@@ -1,0 +1,12 @@
+[package]
+name = "aura-media-pipeline"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aura-core-types.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

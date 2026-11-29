@@ -1,0 +1,1837 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import {
+  createAvatarSvg,
+  DEFAULT_CONSISTENCY_CONFIG,
+  DEMO_ILLUSTRATION_BAMBOO_COURTYARD,
+  DEMO_ILLUSTRATION_CYBER_BAR,
+  DEMO_ILLUSTRATION_RAIN_CAFE,
+  DEMO_ILLUSTRATION_STARLIGHT_OBSERVATORY,
+  INITIAL_CHARACTERS,
+  INITIAL_MEDIA_PROVIDERS,
+  INITIAL_MESSAGES,
+  INITIAL_PROVIDERS,
+  INITIAL_SESSIONS,
+} from '../data/demoData';
+import type {
+  CharacterCard,
+  CharacterDraftRequest,
+  CharacterDraftResult,
+  ChatChunk,
+  ConsistencyPreviewResult,
+  ConsistencyWorkflowConfig,
+  MediaAttachment,
+  MediaProviderConfig,
+  MemoryBudgetStats,
+  MemoryEntry,
+  MemoryTier,
+  Message,
+  ModelFamily,
+  PlatformInfo,
+  ProviderConfig,
+  ProviderTestResult,
+  Session,
+  VaultStatus,
+  WorldInfoDraft,
+} from '../types/models';
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
+}
+
+// In-memory demo store used seamlessly when previewed outside Tauri
+const demoCharacters: CharacterCard[] = INITIAL_CHARACTERS.map((c) => ({ ...c }));
+const demoSessions: Session[] = INITIAL_SESSIONS.map((s) => ({ ...s }));
+const demoMessages: Record<string, Message[]> = Object.fromEntries(
+  Object.entries(INITIAL_MESSAGES).map(([sid, list]) => [
+    sid,
+    list.map((m) => ({
+      ...m,
+      branches: m.branches.map((b) => ({
+        ...b,
+        mediaAttachments: b.mediaAttachments.map((a) => ({ ...a })),
+      })),
+    })),
+  ]),
+);
+const demoProviders: ProviderConfig[] = INITIAL_PROVIDERS.map((p) => ({ ...p }));
+const demoApiKeys: Record<string, string> = {
+  'prov-gemini': 'demo-configured',
+};
+const demoMediaProviders: MediaProviderConfig[] = INITIAL_MEDIA_PROVIDERS.map((m) => ({
+  ...m,
+}));
+const demoMediaApiKeys: Record<string, string> = {
+  'media-flux': 'demo-configured',
+  'media-kling': 'demo-configured',
+};
+
+function generateDemoReply(character: CharacterCard | undefined, userInput: string): string {
+  const name = character?.name ?? '助手';
+  const trimmed = userInput.trim();
+
+  if (character?.id === 'char-lin') {
+    if (trimmed.includes('咖啡') || trimmed.includes('拿铁') || trimmed.includes('喝')) {
+      return `璃音把刚刚拉好花的焦糖玛奇朵轻轻放在垫子上，指尖沿着杯壁试了试温度：\n\n「今天特地多加了一点肉桂粉，刚好能驱散外面的潮气。你刚才说的『${trimmed.slice(0, 18)}』，我其实一直记在心里呢。」`;
+    }
+    return `窗外的雨滴顺着暖黄的玻璃滑落，璃音微微倾身听你说完，眉眼弯成温柔的弧度：\n\n「听起来真有意思呀……如果你不介意的话，今晚可以把『${trimmed.slice(0, 22)}』的故事接着讲给我听吗？」`;
+  }
+
+  if (character?.id === 'char-shen') {
+    return `沈清弦指尖微顿，茶烟在两人之间缓缓散开，他将旧卷轻轻合拢：\n\n「${trimmed.slice(0, 20)}——此事若真与十年前那场风雪有关，恐怕听雪轩地库里还藏着另一半线索。随我来。」`;
+  }
+
+  if (character?.id === 'char-aria') {
+    return `艾莉娅眼睛一亮，手腕上的星纹随着她的动作亮起微光：\n\n「我就知道你会这么选！关于『${trimmed.slice(0, 20)}』，星盘刚刚给出了新的共鸣坐标，抓紧我的斗篷，我们准备出发！」`;
+  }
+
+  if (character?.id === 'char-zero') {
+    return `Zero 抬眼扫过全息终端上的加密信号，随手将冰块放进玻璃杯：\n\n「收到，关于『${trimmed.slice(0, 18)}』的情报已经归档。三十秒后后门通道解锁，别把酒洒在吧台上。」`;
+  }
+
+  return `${name}微微颔首，眼神专注地回应你：\n\n「我明白了。关于你提到的『${trimmed.slice(0, 24)}』，我已经做好准备，我们随时可以继续推进这一幕剧情。」`;
+}
+
+function pickDemoIllustration(characterId?: string): string {
+  switch (characterId) {
+    case 'char-shen':
+      return DEMO_ILLUSTRATION_BAMBOO_COURTYARD;
+    case 'char-aria':
+      return DEMO_ILLUSTRATION_STARLIGHT_OBSERVATORY;
+    case 'char-zero':
+      return DEMO_ILLUSTRATION_CYBER_BAR;
+    default:
+      return DEMO_ILLUSTRATION_RAIN_CAFE;
+  }
+}
+
+export async function getPlatformInfo(): Promise<PlatformInfo> {
+  if (isTauriRuntime()) {
+    return invoke<PlatformInfo>('get_platform_info');
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isMobile = /Android|iPhone|iPad|Mobile/i.test(ua) || (typeof window !== 'undefined' && window.innerWidth < 768);
+  return {
+    os: isMobile ? 'android' : 'windows',
+    arch: isMobile ? 'aarch64' : 'x86_64',
+    isMobile,
+    appVersion: '0.1.0-preview',
+  };
+}
+
+export async function listCharacters(): Promise<CharacterCard[]> {
+  if (isTauriRuntime()) {
+    return invoke<CharacterCard[]>('list_characters');
+  }
+  return [...demoCharacters].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function upsertCharacter(card: CharacterCard): Promise<CharacterCard> {
+  if (isTauriRuntime()) {
+    return invoke<CharacterCard>('upsert_character', { card });
+  }
+  const now = Date.now();
+  const next: CharacterCard = {
+    ...card,
+    id: card.id || `char-${now}`,
+    avatar: card.avatar || createAvatarSvg(card.name || '角', '#0d9488', '#10b981'),
+    referenceImages: card.referenceImages ?? [],
+    createdAt: card.createdAt || now,
+    updatedAt: now,
+  };
+  const idx = demoCharacters.findIndex((c) => c.id === next.id);
+  if (idx >= 0) {
+    demoCharacters[idx] = next;
+  } else {
+    demoCharacters.unshift(next);
+  }
+  return next;
+}
+
+export async function listSessions(): Promise<Session[]> {
+  if (isTauriRuntime()) {
+    return invoke<Session[]>('list_sessions');
+  }
+  return [...demoSessions].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
+}
+
+export async function createSession(characterId: string): Promise<Session> {
+  if (isTauriRuntime()) {
+    return invoke<Session>('create_session', { characterId });
+  }
+  const existing = demoSessions.find((s) => s.characterId === characterId);
+  if (existing) {
+    return existing;
+  }
+  const character = demoCharacters.find((c) => c.id === characterId);
+  const now = Date.now();
+  const session: Session = {
+    id: `sess-${now}`,
+    characterId,
+    title: character ? `${character.name}` : '新对话',
+    pinned: false,
+    unreadCount: 0,
+    lastMessagePreview: character?.firstMessage.slice(0, 48) ?? '新会话已创建',
+    updatedAt: now,
+  };
+  demoSessions.unshift(session);
+
+  if (character?.firstMessage) {
+    demoMessages[session.id] = [
+      {
+        id: `msg-${now}-first`,
+        sessionId: session.id,
+        role: 'assistant',
+        activeBranch: 0,
+        createdAt: now,
+        branches: [
+          {
+            id: `br-${now}-first`,
+            content: character.firstMessage,
+            mediaAttachments: [],
+            modelUsed: demoProviders.find((p) => p.enabled)?.model ?? 'Gemini 2.5 Pro',
+            tokenUsage: { promptTokens: 180, completionTokens: 64 },
+            createdAt: now,
+          },
+        ],
+      },
+    ];
+  } else {
+    demoMessages[session.id] = [];
+  }
+
+  return session;
+}
+
+export async function listMessages(sessionId: string): Promise<Message[]> {
+  if (isTauriRuntime()) {
+    return invoke<Message[]>('list_messages', { sessionId });
+  }
+  const sess = demoSessions.find((s) => s.id === sessionId);
+  if (sess) {
+    sess.unreadCount = 0;
+  }
+  return (demoMessages[sessionId] ?? []).map((m) => ({
+    ...m,
+    branches: [...m.branches],
+  }));
+}
+
+export async function sendMessage(sessionId: string, content: string): Promise<Message> {
+  if (isTauriRuntime()) {
+    return invoke<Message>('send_message', { sessionId, content });
+  }
+
+  const now = Date.now();
+  const list = demoMessages[sessionId] ?? (demoMessages[sessionId] = []);
+  const sess = demoSessions.find((s) => s.id === sessionId);
+  const character = demoCharacters.find((c) => c.id === sess?.characterId);
+  const activeProvider =
+    [...demoProviders]
+      .filter((p) => p.enabled)
+      .sort((a, b) => a.priority - b.priority)[0] ?? demoProviders[0];
+
+  const userMsg: Message = {
+    id: `msg-${now}-u`,
+    sessionId,
+    role: 'user',
+    activeBranch: 0,
+    createdAt: now,
+    branches: [
+      {
+        id: `br-${now}-u`,
+        content,
+        mediaAttachments: [],
+        modelUsed: null,
+        tokenUsage: null,
+        createdAt: now,
+      },
+    ],
+  };
+  list.push(userMsg);
+
+  await new Promise((resolve) => setTimeout(resolve, 360));
+
+  const replyText = generateDemoReply(character, content);
+  const altReplyText = `${character?.name ?? '角色'}放慢语速，换了个角度轻轻接过你的话：\n\n「如果是这样的话，不如我们先把眼前的线索拼起来，看看接下来会发生什么。」`;
+  const replyNow = Date.now();
+
+  const assistantMsg: Message = {
+    id: `msg-${replyNow}-a`,
+    sessionId,
+    role: 'assistant',
+    activeBranch: 0,
+    createdAt: replyNow,
+    branches: [
+      {
+        id: `br-${replyNow}-a1`,
+        content: replyText,
+        mediaAttachments: [],
+        modelUsed: activeProvider?.name.split(' ')[0] ?? 'Gemini 2.5 Pro',
+        tokenUsage: { promptTokens: 420, completionTokens: 112 },
+        createdAt: replyNow,
+      },
+      {
+        id: `br-${replyNow}-a2`,
+        content: altReplyText,
+        mediaAttachments: [],
+        modelUsed: activeProvider?.name.split(' ')[0] ?? 'Gemini 2.5 Pro',
+        tokenUsage: { promptTokens: 420, completionTokens: 86 },
+        createdAt: replyNow + 1,
+      },
+    ],
+  };
+  list.push(assistantMsg);
+
+  if (sess) {
+    sess.lastMessagePreview = replyText.replace(/\n+/g, ' ').slice(0, 52);
+    sess.updatedAt = replyNow;
+    sess.unreadCount = 0;
+  }
+
+  return assistantMsg;
+}
+
+export async function switchMessageBranch(
+  messageId: string,
+  branchIndex: number,
+): Promise<Message> {
+  if (isTauriRuntime()) {
+    return invoke<Message>('switch_message_branch', { messageId, branchIndex });
+  }
+  for (const list of Object.values(demoMessages)) {
+    const target = list.find((m) => m.id === messageId);
+    if (target) {
+      const clamped = Math.max(0, Math.min(branchIndex, target.branches.length - 1));
+      target.activeBranch = clamped;
+      return { ...target, branches: [...target.branches] };
+    }
+  }
+  throw new Error(`Message not found: ${messageId}`);
+}
+
+export async function editMessage(
+  messageId: string,
+  content: string,
+): Promise<Message> {
+  if (isTauriRuntime()) {
+    return invoke<Message>('edit_message', { messageId, content });
+  }
+  for (const [sid, list] of Object.entries(demoMessages)) {
+    const target = list.find((m) => m.id === messageId);
+    if (target) {
+      const idx = Math.max(0, Math.min(target.activeBranch, target.branches.length - 1));
+      const branch = target.branches[idx];
+      if (branch) {
+        target.branches[idx] = { ...branch, content };
+      }
+      if (list[list.length - 1]?.id === messageId) {
+        const sess = demoSessions.find((s) => s.id === sid);
+        if (sess) {
+          sess.lastMessagePreview = content.replace(/\n+/g, ' ').slice(0, 52);
+          sess.updatedAt = Date.now();
+        }
+      }
+      return { ...target, branches: [...target.branches] };
+    }
+  }
+  throw new Error(`Message not found: ${messageId}`);
+}
+
+export async function regenerateMessage(
+  sessionId: string,
+  messageId: string,
+): Promise<Message> {
+  if (isTauriRuntime()) {
+    return invoke<Message>('regenerate_message', { sessionId, messageId });
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 420));
+
+  const list = demoMessages[sessionId] ?? [];
+  const targetIdx = list.findIndex((m) => m.id === messageId);
+  if (targetIdx < 0) {
+    throw new Error(`Message not found: ${messageId}`);
+  }
+  const target = list[targetIdx];
+  const sess = demoSessions.find((s) => s.id === sessionId);
+  const character = demoCharacters.find((c) => c.id === sess?.characterId);
+  const activeProvider =
+    [...demoProviders]
+      .filter((p) => p.enabled)
+      .sort((a, b) => a.priority - b.priority)[0] ?? demoProviders[0];
+
+  const prevUserMsg = [...list.slice(0, targetIdx)]
+    .reverse()
+    .find((m) => m.role === 'user');
+  const prevUserText =
+    prevUserMsg?.branches[prevUserMsg.activeBranch]?.content ?? '继续当前剧情';
+
+  const variantNum = target.branches.length + 1;
+  const variants = [
+    `${character?.name ?? '角色'}换了个更轻柔的语调接过话茬，目光微动：\n\n「其实刚刚我就在想——关于『${prevUserText.slice(0, 18)}』，或许还有另一种更温柔的解法呢。」`,
+    `空气安静了半拍，${character?.name ?? '角色'}轻轻叹了口气，又很快弯起唇角：\n\n「好吧，既然你都这么说了，这一次就按你的节奏继续下去吧。」`,
+    `${character?.name ?? '角色'}微微前倾，眸色在光影里显得格外认真：\n\n「记住刚才的约定哦。等这段风波过去，我们再把细节慢慢补全。」`,
+  ];
+  const newContent =
+    variants[(variantNum - 2) % variants.length] ??
+    generateDemoReply(character, prevUserText);
+
+  const now = Date.now();
+  const newBranch = {
+    id: `br-${now}-regen-${variantNum}`,
+    content: newContent,
+    mediaAttachments: [],
+    modelUsed: activeProvider?.name.split(' ')[0] ?? 'Gemini 2.5 Pro',
+    tokenUsage: { promptTokens: 440, completionTokens: 98 },
+    createdAt: now,
+  };
+
+  target.branches = [...target.branches, newBranch];
+  target.activeBranch = target.branches.length - 1;
+
+  if (targetIdx === list.length - 1 && sess) {
+    sess.lastMessagePreview = newContent.replace(/\n+/g, ' ').slice(0, 52);
+    sess.updatedAt = now;
+  }
+
+  return { ...target, branches: [...target.branches] };
+}
+
+export async function deleteMessage(messageId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('delete_message', { messageId });
+  }
+  for (const [sid, list] of Object.entries(demoMessages)) {
+    const idx = list.findIndex((m) => m.id === messageId);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      const sess = demoSessions.find((s) => s.id === sid);
+      if (sess) {
+        const last = list[list.length - 1];
+        const preview =
+          last?.branches[last.activeBranch]?.content
+            .replace(/\n+/g, ' ')
+            .slice(0, 52) ?? '';
+        sess.lastMessagePreview = preview;
+      }
+      return;
+    }
+  }
+}
+
+export async function deleteSession(sessionId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('delete_session', { sessionId });
+  }
+  const idx = demoSessions.findIndex((s) => s.id === sessionId);
+  if (idx >= 0) {
+    demoSessions.splice(idx, 1);
+  }
+  delete demoMessages[sessionId];
+}
+
+export async function deleteCharacter(characterId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('delete_character', { characterId });
+  }
+  const idx = demoCharacters.findIndex((c) => c.id === characterId);
+  if (idx >= 0) {
+    demoCharacters.splice(idx, 1);
+  }
+}
+
+export async function deleteProvider(providerId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('delete_provider', { providerId });
+  }
+  const idx = demoProviders.findIndex((p) => p.id === providerId);
+  if (idx >= 0) {
+    demoProviders.splice(idx, 1);
+  }
+  delete demoApiKeys[providerId];
+}
+
+export function effectiveModels(prov: {
+  model: string;
+  models?: string[];
+}): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of prov.models ?? []) {
+    const trimmed = raw.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  const active = prov.model.trim();
+  if (active && !seen.has(active)) {
+    out.unshift(active);
+  }
+  return out;
+}
+
+export async function listProviders(): Promise<ProviderConfig[]> {
+  if (isTauriRuntime()) {
+    const list = await invoke<ProviderConfig[]>('list_providers');
+    return list.map((p) => ({ ...p, models: effectiveModels(p) }));
+  }
+  return [...demoProviders]
+    .sort((a, b) => a.priority - b.priority)
+    .map((p) => ({ ...p, models: effectiveModels(p) }));
+}
+
+export async function upsertProvider(
+  config: ProviderConfig,
+  apiKey?: string,
+): Promise<ProviderConfig> {
+  const normalized: ProviderConfig = {
+    ...config,
+    models: effectiveModels(config),
+  };
+  if (isTauriRuntime()) {
+    const saved = await invoke<ProviderConfig>('upsert_provider', {
+      config: normalized,
+      apiKey: apiKey ?? null,
+    });
+    return { ...saved, models: effectiveModels(saved) };
+  }
+  const idx = demoProviders.findIndex((p) => p.id === normalized.id);
+  if (idx >= 0) {
+    demoProviders[idx] = { ...normalized };
+  } else {
+    demoProviders.push({ ...normalized });
+  }
+  if (apiKey !== undefined && apiKey.trim().length > 0) {
+    demoApiKeys[normalized.id] = apiKey.trim();
+  }
+  return { ...normalized };
+}
+
+export async function triggerSceneIllustration(
+  sessionId: string,
+  messageId: string,
+): Promise<MediaAttachment> {
+  if (isTauriRuntime()) {
+    return invoke<MediaAttachment>('trigger_scene_illustration', {
+      sessionId,
+      messageId,
+    });
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 450));
+
+  const sess = demoSessions.find((s) => s.id === sessionId);
+  const character = demoCharacters.find((c) => c.id === sess?.characterId);
+  const list = demoMessages[sessionId] ?? [];
+  const msg = list.find((m) => m.id === messageId);
+
+  const activeMediaProvider =
+    [...demoMediaProviders]
+      .filter(
+        (m) =>
+          m.enabled &&
+          (m.capability === 'imageOnly' || m.capability === 'imageAndVideo'),
+      )
+      .sort((a, b) => a.priority - b.priority)[0] ?? demoMediaProviders[0];
+
+  const candidateRefs =
+    character?.referenceImages && character.referenceImages.length > 0
+      ? character.referenceImages
+      : character?.avatar?.startsWith('data:image/') &&
+          !character.avatar.startsWith('data:image/svg+xml')
+        ? [character.avatar]
+        : [];
+
+  const useRef = Boolean(activeMediaProvider?.useReferenceImage) && candidateRefs.length > 0;
+  const baseUrl = pickDemoIllustration(sess?.characterId);
+
+  let urlOrHash = baseUrl;
+  let promptLabel = '自动提取当前剧情动作与氛围关键词生成的场景插画';
+
+  if (useRef) {
+    const firstRef = candidateRefs[0];
+    const safeHref = firstRef.replace(/"/g, '&quot;');
+    const badgeText = `已接入参考图 (${candidateRefs.length}张) · ${activeMediaProvider?.name ?? '生图节点'}`;
+    urlOrHash = `data:image/svg+xml;utf8,${encodeURIComponent(`
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+        <defs>
+          <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#0f2942"/>
+            <stop offset="100%" stop-color="#0d9488"/>
+          </linearGradient>
+        </defs>
+        <rect width="800" height="480" fill="url(#bg)"/>
+        <image href="${baseUrl}" x="0" y="0" width="800" height="480" preserveAspectRatio="xMidYMid slice" opacity="0.88"/>
+        <rect x="26" y="24" width="380" height="36" rx="18" fill="rgba(15,23,42,0.72)"/>
+        <text x="44" y="47" fill="#6ee7b7" font-family="sans-serif" font-size="14" font-weight="600">${badgeText}</text>
+        <rect x="610" y="24" width="164" height="164" rx="18" fill="#0f172a" stroke="#5eead4" stroke-width="3"/>
+        <clipPath id="refClip"><rect x="614" y="28" width="156" height="156" rx="14"/></clipPath>
+        <image href="${safeHref}" x="614" y="28" width="156" height="156" preserveAspectRatio="xMidYMid slice" clip-path="url(#refClip)"/>
+        <rect x="622" y="156" width="82" height="22" rx="11" fill="rgba(13,148,136,0.9)"/>
+        <text x="663" y="171" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="11" font-weight="600">角色参考图</text>
+      </svg>
+    `)}`;
+    promptLabel = `${badgeText} · 保持角色外貌一致性`;
+  } else {
+    promptLabel = `文生图 · 未使用参考图 (${activeMediaProvider?.name ?? '默认引擎'})`;
+  }
+
+  const attachment: MediaAttachment = {
+    id: `att-${Date.now()}`,
+    kind: 'illustration',
+    urlOrHash,
+    prompt: promptLabel,
+    status: 'ready',
+  };
+  if (msg) {
+    const branch = msg.branches[msg.activeBranch] ?? msg.branches[0];
+    if (branch) {
+      branch.mediaAttachments = [...branch.mediaAttachments, attachment];
+    }
+  }
+  return attachment;
+}
+
+export async function listMediaProviders(): Promise<MediaProviderConfig[]> {
+  if (isTauriRuntime()) {
+    const list = await invoke<MediaProviderConfig[]>('list_media_providers');
+    return list.map((p) => ({ ...p, models: effectiveModels(p) }));
+  }
+  return [...demoMediaProviders]
+    .sort((a, b) => a.priority - b.priority)
+    .map((p) => ({ ...p, models: effectiveModels(p) }));
+}
+
+export async function upsertMediaProvider(
+  config: MediaProviderConfig,
+  apiKey?: string,
+): Promise<MediaProviderConfig> {
+  const normalized: MediaProviderConfig = {
+    ...config,
+    models: effectiveModels(config),
+  };
+  if (isTauriRuntime()) {
+    const saved = await invoke<MediaProviderConfig>('upsert_media_provider', {
+      config: normalized,
+      apiKey: apiKey ?? null,
+    });
+    return { ...saved, models: effectiveModels(saved) };
+  }
+  const idx = demoMediaProviders.findIndex((p) => p.id === normalized.id);
+  if (idx >= 0) {
+    demoMediaProviders[idx] = { ...normalized };
+  } else {
+    demoMediaProviders.push({ ...normalized });
+  }
+  if (apiKey !== undefined && apiKey.trim().length > 0) {
+    demoMediaApiKeys[normalized.id] = apiKey.trim();
+  }
+  return { ...normalized };
+}
+
+export async function deleteMediaProvider(providerId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('delete_media_provider', { providerId });
+  }
+  const idx = demoMediaProviders.findIndex((p) => p.id === providerId);
+  if (idx >= 0) {
+    demoMediaProviders.splice(idx, 1);
+  }
+  delete demoMediaApiKeys[providerId];
+}
+
+export function hasDemoMediaApiKey(providerId: string): boolean {
+  return Boolean(demoMediaApiKeys[providerId]);
+}
+
+export async function testMediaProviderConnection(
+  config: MediaProviderConfig,
+  apiKey?: string,
+): Promise<ProviderTestResult> {
+  if (isTauriRuntime()) {
+    return invoke<ProviderTestResult>('test_media_provider_connection', {
+      config,
+      apiKey: apiKey ?? null,
+    });
+  }
+  const started = performance.now();
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const latencyMs = Math.max(22, Math.round(performance.now() - started));
+
+  const trimmedUrl = config.baseUrl.trim();
+  if (!/^https?:\/\/.+/.test(trimmedUrl)) {
+    return {
+      ok: false,
+      latencyMs,
+      message: 'Endpoint 地址格式无效，需以 http:// 或 https:// 开头',
+    };
+  }
+  if (!config.model.trim()) {
+    return {
+      ok: false,
+      latencyMs,
+      message: '请填写模型名称或工作流 ID',
+    };
+  }
+  const isLocal =
+    config.kind === 'comfyUi' ||
+    trimmedUrl.includes('127.0.0.1') ||
+    trimmedUrl.includes('localhost');
+  const effectiveKey =
+    apiKey?.trim() || (hasDemoMediaApiKey(config.id) ? 'demo' : '');
+  if (!isLocal && config.kind !== 'tts' && !effectiveKey) {
+    return {
+      ok: false,
+      latencyMs,
+      message: '尚未配置 API Key，请先填写并保存密钥',
+    };
+  }
+
+  return {
+    ok: true,
+    latencyMs: isLocal ? 38 : 310,
+    message: `多模态节点校验通过 · ${config.model}${config.useReferenceImage ? ' · 已启用参考图直连' : ''}`,
+  };
+}
+
+export function hasDemoApiKey(providerId: string): boolean {
+  return Boolean(demoApiKeys[providerId]);
+}
+
+function isLocalProviderBaseUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl.trim());
+    return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function buildCharacterAgentMessages(request: CharacterDraftRequest): {
+  systemPrompt: string;
+  userPrompt: string;
+} {
+  const systemPrompt = `你是一名专业的 AI 角色扮演角色卡设计智能体（Character Card Architect）。
+请根据用户提供的角色设定文档、风格倾向、已有草稿与微调指令，提炼出结构化、可直接用于沉浸式角色扮演的角色卡。
+你必须严格只输出一个合法的 JSON 对象（不要输出 Markdown 以外的任何解释文字，也不要输出 <think> 思考过程），字段格式如下：
+{
+  "name": "角色名称",
+  "tagline": "一句话角色定位或头衔（不超过28字）",
+  "systemPrompt": "完整、生动、可直接用于角色扮演的系统提示词，包含性格、说话语气、行为准则与背景",
+  "firstMessage": "富有代入感的角色开场白，包含动作描写与对话",
+  "appearanceTags": ["英文或中英生图视觉标签1", "标签2"],
+  "worldInfo": [
+    { "title": "词条标题", "keywords": ["触发词1", "触发词2"], "content": "世界观补充设定" }
+  ]
+}`;
+
+  const parts: string[] = [];
+  if (request.fileName?.trim()) {
+    parts.push(`来源文件名：${request.fileName.trim()}`);
+  }
+  if (request.styleHint?.trim()) {
+    parts.push(`风格倾向：${request.styleHint.trim()}`);
+  }
+  parts.push(
+    `选项：提炼外观生图词=${request.generateAppearanceTags ? '是（返回 3~8 个标签）' : '否（appearanceTags 返回空数组 []）'}，拆解世界书词条=${request.generateWorldInfo ? '是（按设定拆解关键世界观/地点/道具词条）' : '否（worldInfo 返回空数组 []）'}`,
+  );
+  if (request.currentDraft) {
+    parts.push(
+      `当前已回填的角色卡草稿（请在保留用户有效修改的基础上结合微调指令优化并输出完整 JSON）：\n${JSON.stringify(request.currentDraft, null, 2)}`,
+    );
+  }
+  if (request.refineInstruction?.trim()) {
+    parts.push(`微调指令（请重点体现）：${request.refineInstruction.trim()}`);
+  }
+  parts.push(`角色设定原文：\n${request.sourceText.trim()}`);
+
+  return { systemPrompt, userPrompt: parts.join('\n\n') };
+}
+
+function stripThinkBlocks(raw: string): string {
+  return raw.replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '').trim();
+}
+
+function extractBalancedJsonObject(raw: string): string | null {
+  const trimmed = raw.trim();
+  const unfenced = trimmed.startsWith('```json')
+    ? trimmed.slice(7).replace(/```$/, '').trim()
+    : trimmed.startsWith('```')
+      ? trimmed.slice(3).replace(/```$/, '').trim()
+      : trimmed;
+
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < unfenced.length; i += 1) {
+    const ch = unfenced[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"' && start !== -1) {
+      inString = true;
+    } else if (ch === '{') {
+      if (start === -1) start = i;
+      depth += 1;
+    } else if (ch === '}' && start !== -1) {
+      depth -= 1;
+      if (depth === 0) {
+        return unfenced.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeStringList(val: unknown): string[] {
+  if (Array.isArray(val)) {
+    return val.map((v) => String(v ?? '').trim()).filter(Boolean);
+  }
+  if (typeof val === 'string') {
+    return val
+      .split(/[,，、;；\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function parseCharacterDraftResponse(
+  rawText: string,
+  request: CharacterDraftRequest,
+  modelUsed: string,
+): CharacterDraftResult {
+  const cleaned = extractBalancedJsonObject(stripThinkBlocks(rawText));
+  if (!cleaned) {
+    throw new Error('未在模型响应中找到有效的 JSON 对象');
+  }
+
+  const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+  const rawName = typeof parsed.name === 'string' ? parsed.name.trim() : '';
+  const rawTagline = typeof parsed.tagline === 'string' ? parsed.tagline.trim() : '';
+  const rawSystemPrompt =
+    typeof parsed.systemPrompt === 'string'
+      ? parsed.systemPrompt.trim()
+      : typeof parsed.system_prompt === 'string'
+        ? parsed.system_prompt.trim()
+        : '';
+  const rawFirstMessage =
+    typeof parsed.firstMessage === 'string'
+      ? parsed.firstMessage.trim()
+      : typeof parsed.first_message === 'string'
+        ? parsed.first_message.trim()
+        : typeof parsed.first_mes === 'string'
+          ? parsed.first_mes.trim()
+          : '';
+
+  if (!rawName && !rawTagline && !rawSystemPrompt && !rawFirstMessage) {
+    throw new Error('模型返回的 JSON 缺少有效的角色核心字段');
+  }
+
+  const name =
+    rawName ||
+    request.fileName
+      ?.replace(/\.[^.]+$/, '')
+      .replace(/[_-]?人物设定集?.*$/, '')
+      .trim() ||
+    '未命名角色';
+
+  const appearanceTags = request.generateAppearanceTags
+    ? normalizeStringList(parsed.appearanceTags ?? parsed.appearance_tags)
+    : [];
+
+  const rawWorldInfo = Array.isArray(parsed.worldInfo)
+    ? parsed.worldInfo
+    : Array.isArray(parsed.world_info)
+      ? parsed.world_info
+      : [];
+
+  const worldInfo: WorldInfoDraft[] = request.generateWorldInfo
+    ? rawWorldInfo
+        .map((item) => {
+          const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+          const content = typeof rec.content === 'string' ? rec.content.trim() : '';
+          if (!content) return null;
+          return {
+            title:
+              typeof rec.title === 'string' && rec.title.trim()
+                ? rec.title.trim()
+                : '世界观词条',
+            keywords: normalizeStringList(rec.keywords),
+            content,
+          };
+        })
+        .filter((item): item is WorldInfoDraft => item !== null)
+    : [];
+
+  const now = Date.now();
+  const card: CharacterCard = {
+    id: `char-${now}`,
+    name,
+    avatar: '',
+    tagline: rawTagline || `${name} · 智能体精炼角色`,
+    systemPrompt:
+      rawSystemPrompt || `你是${name}，请保持角色性格与语气，自然地与用户展开互动。`,
+    firstMessage:
+      rawFirstMessage ||
+      `*${name}轻轻抬起视线，唇角扬起一丝温和的弧度。*\n「终于等到你了，今天想从哪一段故事开始？」`,
+    appearanceTags,
+    worldInfoIds: worldInfo.map((_, i) => `wi-draft-${now}-${i}`),
+    referenceImages: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const agentSteps = [
+    '1. 解析设定文档并组装智能体设计请求',
+    `2. 通过模型网关（${modelUsed}）生成角色人设与系统提示词`,
+    appearanceTags.length > 0
+      ? `3. 提炼 ${appearanceTags.length} 个外观生图标签并回填`
+      : '3. 已按选项跳过外观生图词提炼',
+    worldInfo.length > 0
+      ? `4. 生成开场白、拆解 ${worldInfo.length} 条世界书词条并回填预览表单`
+      : '4. 生成角色开场白并回填预览表单',
+  ];
+  if (request.refineInstruction?.trim()) {
+    agentSteps.push(`5. 已应用微调指令：${request.refineInstruction.trim()}`);
+  }
+
+  return {
+    card,
+    worldInfo,
+    agentSteps,
+    usedLlm: true,
+    modelUsed,
+  };
+}
+
+async function requestProviderGatewayCompletion(
+  provider: ProviderConfig,
+  apiKey: string,
+  systemPrompt: string,
+  userPrompt: string,
+): Promise<{ content: string; modelUsed: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60_000);
+
+  try {
+    if (provider.kind === 'gemini') {
+      let base = provider.baseUrl.trim().replace(/\/+$/, '');
+      if (!base) {
+        base = 'https://generativelanguage.googleapis.com/v1beta';
+      } else if (!/\/v1(?:beta|alpha)?$/i.test(base)) {
+        base = `${base}/v1beta`;
+      }
+      const endpoint = `${base}/models/${encodeURIComponent(provider.model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const body: Record<string, unknown> = {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          temperature: 0.5,
+          maxOutputTokens: 4096,
+        },
+      };
+      if (provider.safetyBlockNone) {
+        body.safetySettings = [
+          'HARM_CATEGORY_HARASSMENT',
+          'HARM_CATEGORY_HATE_SPEECH',
+          'HARM_CATEGORY_SEXUALLY_EXPLICIT',
+          'HARM_CATEGORY_DANGEROUS_CONTENT',
+        ].map((category) => ({ category, threshold: 'BLOCK_NONE' }));
+      }
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        throw new Error(`HTTP ${resp.status} ${errText.slice(0, 180)}`.trim());
+      }
+      const data = (await resp.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string }> };
+        }>;
+      };
+      const text =
+        data.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text ?? '')
+          .join('') ?? '';
+      if (!text.trim()) {
+        throw new Error('Gemini 网关返回空内容');
+      }
+      return { content: text, modelUsed: provider.model };
+    }
+
+    const base = provider.baseUrl.trim().replace(/\/+$/, '');
+    const endpoint = base.endsWith('/chat/completions')
+      ? base
+      : `${base}/chat/completions`;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: provider.model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.5,
+        max_tokens: 4096,
+        stream: false,
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`HTTP ${resp.status} ${errText.slice(0, 180)}`.trim());
+    }
+    const data = (await resp.json()) as {
+      model?: string;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const text = data.choices?.[0]?.message?.content ?? '';
+    if (!text.trim()) {
+      throw new Error('OpenAI 兼容网关返回空内容');
+    }
+    return {
+      content: text,
+      modelUsed: data.model || provider.model,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function generateCharacterFromDoc(
+  request: CharacterDraftRequest,
+): Promise<CharacterDraftResult> {
+  if (!request.sourceText.trim()) {
+    throw new Error('请先上传设定文档或输入角色设定文本');
+  }
+
+  if (isTauriRuntime()) {
+    return invoke<CharacterDraftResult>('generate_character_from_doc', { request });
+  }
+
+  const candidates = [...demoProviders]
+    .filter((p) => p.enabled)
+    .sort((a, b) => a.priority - b.priority)
+    .map((p) => {
+      const storedKey = (demoApiKeys[p.id] ?? '').trim();
+      const realKey = storedKey && storedKey !== 'demo-configured' ? storedKey : '';
+      return { provider: p, apiKey: realKey };
+    })
+    .filter(
+      ({ provider, apiKey }) =>
+        Boolean(apiKey) || isLocalProviderBaseUrl(provider.baseUrl),
+    );
+
+  if (candidates.length === 0) {
+    throw new Error(
+      '未检测到可用的模型网关节点，请先在「设置 → API 设置」中启用供应商并填写有效 API Key（本地 Ollama 等本地节点无需密钥）',
+    );
+  }
+
+  const { systemPrompt, userPrompt } = buildCharacterAgentMessages(request);
+  let lastError: string | null = null;
+
+  for (const { provider, apiKey } of candidates) {
+    try {
+      const completion = await requestProviderGatewayCompletion(
+        provider,
+        apiKey,
+        systemPrompt,
+        userPrompt,
+      );
+      return parseCharacterDraftResponse(
+        completion.content,
+        request,
+        completion.modelUsed,
+      );
+    } catch (err) {
+      lastError = `${provider.name}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  throw new Error(`模型网关生成智能解析失败：${lastError ?? '所有节点均不可用'}`);
+}
+
+export async function testProviderConnection(
+  config: ProviderConfig,
+  apiKey?: string,
+): Promise<ProviderTestResult> {
+  if (isTauriRuntime()) {
+    return invoke<ProviderTestResult>('test_provider_connection', {
+      config,
+      apiKey: apiKey ?? null,
+    });
+  }
+
+  const started = performance.now();
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const latencyMs = Math.max(24, Math.round(performance.now() - started));
+
+  const trimmedUrl = config.baseUrl.trim();
+  if (!/^https?:\/\/.+/.test(trimmedUrl)) {
+    return {
+      ok: false,
+      latencyMs,
+      message: 'Endpoint 地址格式无效，需以 http:// 或 https:// 开头',
+    };
+  }
+  if (!config.model.trim()) {
+    return {
+      ok: false,
+      latencyMs,
+      message: '请填写有效的模型名称（Model ID）',
+    };
+  }
+
+  const isLocal =
+    trimmedUrl.includes('127.0.0.1') || trimmedUrl.includes('localhost');
+  const effectiveKey = apiKey?.trim() || (hasDemoApiKey(config.id) ? 'demo' : '');
+
+  if (!isLocal && !effectiveKey) {
+    return {
+      ok: false,
+      latencyMs,
+      message: '尚未配置 API Key，请先填写并保存密钥',
+    };
+  }
+
+  return {
+    ok: true,
+    latencyMs: isLocal ? 42 : 340,
+    message: isLocal
+      ? `本地服务校验通过（${config.model}）`
+      : `节点校验通过 · ${config.model}${config.safetyBlockNone ? ' · BLOCK_NONE 就绪' : ''}`,
+  };
+}
+
+// In-memory demo Vault & Consistency state for browser preview
+let demoVaultUnlocked = true;
+let demoVaultPassword: string | null = null;
+let demoConsistencyConfig: ConsistencyWorkflowConfig = {
+  ...DEFAULT_CONSISTENCY_CONFIG,
+  profiles: DEFAULT_CONSISTENCY_CONFIG.profiles.map((p) => ({ ...p })),
+};
+
+function currentDemoVaultStatus(): VaultStatus {
+  const secretCount = Object.values(demoApiKeys).filter(Boolean).length;
+  return {
+    initialized: true,
+    unlocked: demoVaultUnlocked,
+    hasMasterPassword: Boolean(demoVaultPassword),
+    secretCount,
+    cipher: 'XChaCha20-Poly1305',
+    kdf: demoVaultPassword ? 'argon2id' : 'deviceKey',
+    vaultPath: 'AppLocalData/aura-rp/secrets.auravault',
+  };
+}
+
+export async function getVaultStatus(): Promise<VaultStatus> {
+  if (isTauriRuntime()) {
+    return invoke<VaultStatus>('get_vault_status');
+  }
+  return currentDemoVaultStatus();
+}
+
+export async function unlockVault(passphrase: string): Promise<VaultStatus> {
+  if (isTauriRuntime()) {
+    return invoke<VaultStatus>('unlock_vault', { passphrase });
+  }
+  if (demoVaultPassword && passphrase !== demoVaultPassword) {
+    throw new Error('主密码不正确，无法解密密钥库');
+  }
+  demoVaultUnlocked = true;
+  return currentDemoVaultStatus();
+}
+
+export async function lockVault(): Promise<VaultStatus> {
+  if (isTauriRuntime()) {
+    return invoke<VaultStatus>('lock_vault');
+  }
+  demoVaultUnlocked = false;
+  return currentDemoVaultStatus();
+}
+
+export async function setVaultMasterPassword(
+  currentPassphrase?: string | null,
+  newPassphrase?: string | null,
+): Promise<VaultStatus> {
+  if (isTauriRuntime()) {
+    return invoke<VaultStatus>('set_vault_master_password', {
+      currentPassphrase: currentPassphrase ?? null,
+      newPassphrase: newPassphrase ?? null,
+    });
+  }
+  if (demoVaultPassword && currentPassphrase !== demoVaultPassword) {
+    throw new Error('当前主密码验证失败');
+  }
+  const trimmed = newPassphrase?.trim();
+  demoVaultPassword = trimmed ? trimmed : null;
+  demoVaultUnlocked = true;
+  return currentDemoVaultStatus();
+}
+
+export async function exportEncryptedVault(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_encrypted_vault');
+  }
+  if (!demoVaultUnlocked) {
+    throw new Error('密钥库已锁定，请先解锁后再导出');
+  }
+  const envelope = {
+    version: 1,
+    cipher: 'XChaCha20-Poly1305',
+    kdf: demoVaultPassword ? 'argon2id' : 'deviceKey',
+    saltB64: btoa('aura-rp-demo-salt-16b'),
+    nonceB64: btoa('aura-rp-demo-nonce-24bytes'),
+    ciphertextB64: btoa(
+      unescape(encodeURIComponent(JSON.stringify(demoApiKeys))),
+    ),
+    updatedAt: Date.now(),
+  };
+  return JSON.stringify(envelope, null, 2);
+}
+
+export async function importEncryptedVault(
+  envelopeJson: string,
+  passphrase?: string | null,
+): Promise<VaultStatus> {
+  if (isTauriRuntime()) {
+    return invoke<VaultStatus>('import_encrypted_vault', {
+      envelopeJson,
+      passphrase: passphrase ?? null,
+    });
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(envelopeJson) as Record<string, unknown>;
+  } catch {
+    throw new Error('无效的 .auravault 加密包 JSON');
+  }
+  if (parsed.kdf === 'argon2id' && !passphrase?.trim()) {
+    throw new Error('该 .auravault 包受 Argon2id 主密码保护，请输入解锁密码');
+  }
+  if (typeof parsed.ciphertextB64 === 'string') {
+    try {
+      const decoded = JSON.parse(
+        decodeURIComponent(escape(atob(parsed.ciphertextB64))),
+      ) as Record<string, string>;
+      Object.assign(demoApiKeys, decoded);
+    } catch {
+      // keep existing demo keys if envelope came from native binary ciphertext
+    }
+  }
+  if (passphrase?.trim()) {
+    demoVaultPassword = passphrase.trim();
+  }
+  demoVaultUnlocked = true;
+  return currentDemoVaultStatus();
+}
+
+export async function getConsistencyConfig(): Promise<ConsistencyWorkflowConfig> {
+  if (isTauriRuntime()) {
+    const cfg = await invoke<ConsistencyWorkflowConfig>('get_consistency_config');
+    return {
+      ...cfg,
+      modelOverrides: cfg.modelOverrides ?? [],
+    };
+  }
+  return {
+    ...demoConsistencyConfig,
+    profiles: demoConsistencyConfig.profiles.map((p) => ({ ...p })),
+    modelOverrides: (demoConsistencyConfig.modelOverrides ?? []).map((o) => ({ ...o })),
+  };
+}
+
+export async function updateConsistencyConfig(
+  config: ConsistencyWorkflowConfig,
+): Promise<ConsistencyWorkflowConfig> {
+  const payload: ConsistencyWorkflowConfig = {
+    ...config,
+    modelOverrides: config.modelOverrides ?? [],
+  };
+  if (isTauriRuntime()) {
+    const saved = await invoke<ConsistencyWorkflowConfig>('update_consistency_config', {
+      config: payload,
+    });
+    return { ...saved, modelOverrides: saved.modelOverrides ?? [] };
+  }
+  demoConsistencyConfig = {
+    ...payload,
+    profiles: payload.profiles.map((p) => ({ ...p })),
+    modelOverrides: payload.modelOverrides.map((o) => ({ ...o })),
+  };
+  return {
+    ...demoConsistencyConfig,
+    profiles: demoConsistencyConfig.profiles.map((p) => ({ ...p })),
+    modelOverrides: demoConsistencyConfig.modelOverrides.map((o) => ({ ...o })),
+  };
+}
+
+function detectDemoModelFamily(provider?: ProviderConfig): ModelFamily {
+  if (!provider) return 'gemini';
+  if (provider.kind === 'gemini') return 'gemini';
+  const hay = `${provider.name} ${provider.model} ${provider.baseUrl}`.toLowerCase();
+  if (hay.includes('deepseek')) return 'deepSeek';
+  if (hay.includes('claude') || hay.includes('anthropic')) return 'claude';
+  if (hay.includes('127.0.0.1') || hay.includes('localhost') || hay.includes('ollama')) {
+    return 'localOllama';
+  }
+  if (hay.includes('gpt') || hay.includes('openai')) return 'openAi';
+  return 'generic';
+}
+
+export async function previewConsistencyWorkflow(options?: {
+  providerId?: string;
+  modelId?: string;
+  characterId?: string;
+  sampleRawOutput?: string;
+}): Promise<ConsistencyPreviewResult> {
+  if (isTauriRuntime()) {
+    return invoke<ConsistencyPreviewResult>('preview_consistency_workflow', {
+      providerId: options?.providerId ?? null,
+      modelId: options?.modelId ?? null,
+      characterId: options?.characterId ?? null,
+      sampleRawOutput: options?.sampleRawOutput ?? null,
+    });
+  }
+
+  const baseProvider =
+    (options?.providerId
+      ? demoProviders.find((p) => p.id === options.providerId)
+      : undefined) ??
+    [...demoProviders]
+      .filter((p) => p.enabled)
+      .sort((a, b) => a.priority - b.priority)[0] ??
+    demoProviders[0];
+
+  const effectiveModelId = options?.modelId?.trim() || baseProvider?.model || 'gemini-2.5-pro';
+  const activeProvider: ProviderConfig | undefined = baseProvider
+    ? { ...baseProvider, model: effectiveModelId }
+    : undefined;
+
+  const family = detectDemoModelFamily(activeProvider);
+  const familyProfile =
+    demoConsistencyConfig.profiles.find((p) => p.family === family) ??
+    demoConsistencyConfig.profiles[0];
+
+  const scopedKey = `${activeProvider?.id ?? 'default'}::${effectiveModelId}`;
+  const override =
+    (demoConsistencyConfig.modelOverrides ?? []).find((o) => o.modelKey === scopedKey) ??
+    (demoConsistencyConfig.modelOverrides ?? []).find((o) => o.modelKey === effectiveModelId);
+
+  const temperatureOffset =
+    override?.temperatureOffset ?? familyProfile?.temperatureOffset ?? 0;
+  const injectAnchor =
+    override?.injectPostHistoryAnchor ?? familyProfile?.injectPostHistoryAnchor ?? true;
+  const preferXml =
+    override?.preferXmlSections ?? familyProfile?.preferXmlSections ?? false;
+  const stripThink =
+    demoConsistencyConfig.stripThinkBlocks &&
+    (override?.stripThinkTags ?? familyProfile?.stripThinkTags ?? true);
+  const customPrompt = override?.customPrompt?.trim() ?? '';
+
+  const character =
+    demoCharacters.find((c) => c.id === options?.characterId) ?? demoCharacters[0];
+  const charName = character?.name ?? '星野璃音';
+
+  const lengthHint =
+    demoConsistencyConfig.targetLength === 'short'
+      ? '精简紧凑 (120-200字)'
+      : demoConsistencyConfig.targetLength === 'detailed'
+        ? '细腻沉浸 (350-550字)'
+        : '适中自然 (200-350字)';
+  const quoteHint =
+    demoConsistencyConfig.quoteStyle === 'cornerBrackets'
+      ? '使用「直角引号」包裹对白'
+      : demoConsistencyConfig.quoteStyle === 'doubleQuotes'
+        ? '使用“双引号”包裹对白'
+        : '保持原文引号格式';
+
+  const customSectionXml = customPrompt
+    ? `\n  <model_tuning model="${effectiveModelId}">${customPrompt}</model_tuning>`
+    : '';
+  const customSectionMd = customPrompt
+    ? `\n\n### 模型专属微调指令（${effectiveModelId}）\n${customPrompt}`
+    : '';
+
+  const compiledSystemExcerpt = preferXml
+    ? `<aura_contract>\n  <character>${charName}</character>\n  <model>${effectiveModelId}</model>\n  <language>${demoConsistencyConfig.enforceLanguage}</language>\n  <length>${lengthHint}</length>\n  <dialogue_style>${quoteHint}</dialogue_style>\n  <rules>${demoConsistencyConfig.forbidOoc ? '禁止OOC与代写用户动作' : '标准RP'}</rules>${customSectionXml}\n</aura_contract>`
+    : `【统一人设契约 · ${charName} (${effectiveModelId})】\n- 输出语言：${demoConsistencyConfig.enforceLanguage}\n- 篇幅目标：${lengthHint}\n- 引号规范：${quoteHint}\n- 深度-1 锚点：${injectAnchor ? '已注入角色口吻巩固锚点' : '未注入'}${customSectionMd}`;
+
+  const rawSample =
+    options?.sampleRawOutput?.trim() ||
+    `<think>用户看起来有点累，需要保持${charName}的语气，不要代写用户的动作。</think>\n${charName}：“外面雨还没停呢，先喝口热拿铁暖暖手吧。”`;
+
+  let normalized = rawSample;
+  const appliedRules: string[] = [];
+  let strippedThink = false;
+  let repaired = false;
+
+  if (stripThink && /<think>[\s\S]*?<\/think>/i.test(normalized)) {
+    normalized = normalized.replace(/<think>[\s\S]*?<\/think>\s*/gi, '');
+    strippedThink = true;
+    appliedRules.push('已剥离 <think> 推理块');
+  }
+  if (demoConsistencyConfig.stripSpeakerPrefix) {
+    const prefixRe = new RegExp(`^${charName}\\s*[：:]\\s*`);
+    if (prefixRe.test(normalized)) {
+      normalized = normalized.replace(prefixRe, '');
+      repaired = true;
+      appliedRules.push(`已剥离「${charName}：」说话人前缀`);
+    }
+  }
+  if (demoConsistencyConfig.quoteStyle === 'cornerBrackets' && /[“”]/.test(normalized)) {
+    normalized = normalized.replace(/“/g, '「').replace(/”/g, '」');
+    repaired = true;
+    appliedRules.push('对白引号已统一为「直角引号」');
+  } else if (demoConsistencyConfig.quoteStyle === 'doubleQuotes' && /[「」]/.test(normalized)) {
+    normalized = normalized.replace(/「/g, '“').replace(/」/g, '”');
+    repaired = true;
+    appliedRules.push('对白引号已统一为“双引号”');
+  }
+  if (demoConsistencyConfig.forbidOoc) {
+    appliedRules.push('通过 OOC / 代写用户防线审计');
+  }
+  if (customPrompt) {
+    appliedRules.push(`已注入专属微调 (${override?.templateId ?? 'custom'})`);
+  }
+
+  const baseTemp = 0.85;
+  const calibratedTemperature = Number(
+    Math.max(0.1, Math.min(1.5, baseTemp + temperatureOffset)).toFixed(2),
+  );
+
+  return {
+    family,
+    providerName: `${activeProvider?.name ?? 'Gemini 2.5 Pro'} · ${effectiveModelId}`,
+    calibratedTemperature,
+    injectedAnchor: injectAnchor,
+    compiledSystemExcerpt,
+    sampleNormalizedOutput: normalized.trim(),
+    report: {
+      family,
+      score: demoConsistencyConfig.enabled ? 96 : 78,
+      appliedRules,
+      warnings: [],
+      strippedThink,
+      repaired,
+    },
+  };
+}
+
+const SHORT_TERM_MEMORY_MAX_BYTES = 64 * 1024 * 1024;
+const LONG_TERM_MEMORY_MAX_BYTES = 16 * 1024 * 1024;
+const demoTextEncoder = new TextEncoder();
+
+const demoMemories: Record<string, MemoryEntry[]> = {
+  'sess-lin': [
+    {
+      id: 'mem-demo-lin-core',
+      sessionId: 'sess-lin',
+      characterId: 'char-lin',
+      tier: 'longTerm',
+      title: '微光咖啡馆雨夜初遇',
+      keywords: ['微光咖啡馆', '肉桂拿铁', '雨夜', '店长'],
+      content: '在雨夜街角的微光咖啡馆里，璃音为你温好了肉桂拿铁，习惯把温度刚刚好的饮品推到桌对侧。',
+      importance: 90,
+      pinnedCore: true,
+      sourceStartTs: Date.now() - 360_000,
+      sourceEndTs: Date.now() - 300_000,
+      tokenEstimate: 48,
+      createdAt: Date.now() - 300_000,
+      updatedAt: Date.now() - 300_000,
+    },
+  ],
+};
+
+function estimateMemoryBytes(entry: MemoryEntry): number {
+  const payload = `${entry.title}\n${entry.keywords.join(',')}\n${entry.content}`;
+  return demoTextEncoder.encode(payload).byteLength;
+}
+
+function cloneMemoryEntry(entry: MemoryEntry): MemoryEntry {
+  return {
+    ...entry,
+    keywords: [...entry.keywords],
+  };
+}
+
+function computeDemoMemoryStats(entries: MemoryEntry[]): MemoryBudgetStats {
+  let shortTermCount = 0;
+  let shortTermBytes = 0;
+  let longTermCount = 0;
+  let longTermBytes = 0;
+
+  for (const entry of entries) {
+    const bytes = estimateMemoryBytes(entry);
+    if (entry.tier === 'shortTerm') {
+      shortTermCount += 1;
+      shortTermBytes += bytes;
+    } else {
+      longTermCount += 1;
+      longTermBytes += bytes;
+    }
+  }
+
+  return {
+    shortTermCount,
+    shortTermBytes,
+    shortTermMaxBytes: SHORT_TERM_MEMORY_MAX_BYTES,
+    longTermCount,
+    longTermBytes,
+    longTermMaxBytes: LONG_TERM_MEMORY_MAX_BYTES,
+  };
+}
+
+function pruneTierInPlace(
+  entries: MemoryEntry[],
+  tier: MemoryTier,
+  maxBytes: number,
+): MemoryEntry[] {
+  const matching = entries.filter((e) => e.tier === tier);
+  const others = entries.filter((e) => e.tier !== tier);
+  let total = matching.reduce((sum, e) => sum + estimateMemoryBytes(e), 0);
+
+  if (total <= maxBytes) {
+    return entries;
+  }
+
+  // Keep pinnedCore first, then higher importance and newer updates
+  const sorted = [...matching].sort((a, b) => {
+    if (a.pinnedCore !== b.pinnedCore) return a.pinnedCore ? 1 : -1;
+    if (a.importance !== b.importance) return a.importance - b.importance;
+    return a.updatedAt - b.updatedAt;
+  });
+
+  const droppedIds = new Set<string>();
+  for (const candidate of sorted) {
+    if (total <= maxBytes) break;
+    if (candidate.pinnedCore) continue;
+    droppedIds.add(candidate.id);
+    total -= estimateMemoryBytes(candidate);
+  }
+
+  return [...others, ...matching.filter((e) => !droppedIds.has(e.id))];
+}
+
+export async function listSessionMemories(
+  sessionId: string,
+  tier?: MemoryTier,
+): Promise<MemoryEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<MemoryEntry[]>('list_session_memories', {
+      sessionId,
+      tier: tier ?? null,
+    });
+  }
+
+  const list = demoMemories[sessionId] ?? [];
+  return list
+    .filter((entry) => !tier || entry.tier === tier)
+    .sort((a, b) => {
+      if (a.pinnedCore !== b.pinnedCore) return a.pinnedCore ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    })
+    .map(cloneMemoryEntry);
+}
+
+export async function getMemoryBudgetStats(
+  sessionId: string,
+): Promise<MemoryBudgetStats> {
+  if (isTauriRuntime()) {
+    return invoke<MemoryBudgetStats>('get_memory_budget_stats', { sessionId });
+  }
+  return computeDemoMemoryStats(demoMemories[sessionId] ?? []);
+}
+
+export async function consolidateSessionMemories(
+  sessionId: string,
+): Promise<MemoryBudgetStats> {
+  if (isTauriRuntime()) {
+    return invoke<MemoryBudgetStats>('consolidate_session_memories', {
+      sessionId,
+    });
+  }
+
+  const sess = demoSessions.find((s) => s.id === sessionId);
+  const characterId = sess?.characterId ?? 'unknown';
+  const msgs = demoMessages[sessionId] ?? [];
+  const existing = demoMemories[sessionId] ?? [];
+  const lastCoveredTs = existing.reduce(
+    (maxTs, item) => Math.max(maxTs, item.sourceEndTs),
+    0,
+  );
+  const uncompacted = msgs.filter((m) => m.createdAt > lastCoveredTs);
+
+  let next = [...existing];
+  if (uncompacted.length > 0) {
+    const now = Date.now();
+    const snippets = uncompacted
+      .slice(-6)
+      .map((m) => {
+        const text =
+          m.branches[m.activeBranch]?.content ?? m.branches[0]?.content ?? '';
+        const roleLabel = m.role === 'user' ? '用户' : '角色';
+        return `${roleLabel}: ${text.replace(/\s+/g, ' ').slice(0, 64)}`;
+      })
+      .join(' | ');
+    const startTs = uncompacted[0].createdAt;
+    const endTs = uncompacted[uncompacted.length - 1].createdAt;
+    next.push({
+      id: `mem-demo-${now}`,
+      sessionId,
+      characterId,
+      tier: 'shortTerm',
+      title: `剧情阶段摘要 (${uncompacted.length} 条消息)`,
+      keywords: [sess?.title ?? '对话', '阶段摘要'],
+      content: snippets,
+      importance: uncompacted.length >= 4 ? 75 : 55,
+      pinnedCore: false,
+      sourceStartTs: startTs,
+      sourceEndTs: endTs,
+      tokenEstimate: Math.max(16, Math.ceil(snippets.length / 2)),
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  // Promote eligible short-term entries (importance >= 70) to longTerm
+  next = next.map((entry) =>
+    entry.tier === 'shortTerm' && entry.importance >= 70
+      ? { ...entry, tier: 'longTerm', updatedAt: Date.now() }
+      : entry,
+  );
+  next = pruneTierInPlace(next, 'shortTerm', SHORT_TERM_MEMORY_MAX_BYTES);
+  next = pruneTierInPlace(next, 'longTerm', LONG_TERM_MEMORY_MAX_BYTES);
+
+  demoMemories[sessionId] = next;
+  return computeDemoMemoryStats(next);
+}
+
+export async function deleteMemoryEntry(memoryId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('delete_memory_entry', { memoryId });
+  }
+
+  for (const [sid, list] of Object.entries(demoMemories)) {
+    const idx = list.findIndex((item) => item.id === memoryId);
+    if (idx >= 0) {
+      demoMemories[sid] = list.filter((item) => item.id !== memoryId);
+      return;
+    }
+  }
+}
+
+export async function subscribeChatEvents(
+  onChunk: (chunk: ChatChunk) => void,
+  onDone: (payload: { sessionId: string; messageId: string }) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisteners: UnlistenFn[] = [];
+  try {
+    unlisteners.push(
+      await listen<ChatChunk>('chat:chunk', (event) => {
+        onChunk(event.payload);
+      }),
+    );
+    unlisteners.push(
+      await listen<{ sessionId: string; messageId: string }>('chat:done', (event) => {
+        onDone(event.payload);
+      }),
+    );
+  } catch {
+    // Gracefully ignore if event capability is absent
+  }
+  return () => {
+    for (const unlisten of unlisteners) {
+      unlisten();
+    }
+  };
+}
+
+/**
+ * Parses a SillyTavern V2 JSON file or PNG file containing a `tEXt` chunk with keyword `chara`.
+ */
+export async function parseSillyTavernCardFile(file: File): Promise<Partial<CharacterCard>> {
+  if (file.name.toLowerCase().endsWith('.json')) {
+    const text = await file.text();
+    return extractStFieldsFromJson(text);
+  }
+
+  if (file.name.toLowerCase().endsWith('.png')) {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    const jsonText = extractPngCharaText(bytes);
+    if (!jsonText) {
+      throw new Error('PNG 中未找到 SillyTavern chara 元数据块');
+    }
+    const parsed = extractStFieldsFromJson(jsonText);
+    const avatarDataUrl = await readImageFileAsDataUrl(file, 256);
+    const refDataUrl = await readImageFileAsDataUrl(file, 768);
+    return {
+      ...parsed,
+      avatar: avatarDataUrl,
+      referenceImages: refDataUrl ? [refDataUrl] : [],
+    };
+  }
+
+  throw new Error('仅支持 .json 或 .png 格式的 SillyTavern V2 角色卡');
+}
+
+/**
+ * Reads an image file and resizes it cleanly using an offscreen canvas so
+ * avatars stay <= 256px and reference images stay <= 768px.
+ */
+export async function readImageFileAsDataUrl(
+  file: File,
+  maxDim = 768,
+): Promise<string> {
+  const rawDataUrl = await fileToDataUrl(file);
+  if (typeof document === 'undefined') return rawDataUrl;
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const { naturalWidth: w, naturalHeight: h } = img;
+      if (!w || !h || (w <= maxDim && h <= maxDim)) {
+        resolve(rawDataUrl);
+        return;
+      }
+      const scale = Math.min(maxDim / w, maxDim / h);
+      const targetW = Math.max(1, Math.round(w * scale));
+      const targetH = Math.max(1, Math.round(h * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(rawDataUrl);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+      resolve(canvas.toDataURL(mime, 0.88));
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+}
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('读取图片头像失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function extractStFieldsFromJson(rawJson: string): Partial<CharacterCard> {
+  const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+  const data = (parsed.data && typeof parsed.data === 'object'
+    ? parsed.data
+    : parsed) as Record<string, unknown>;
+
+  const name = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : '导入角色';
+  const description = typeof data.description === 'string' ? data.description : '';
+  const personality = typeof data.personality === 'string' ? data.personality : '';
+  const systemPrompt =
+    typeof data.system_prompt === 'string' && data.system_prompt.trim()
+      ? data.system_prompt
+      : [description, personality].filter(Boolean).join('\n\n');
+  const firstMessage = typeof data.first_mes === 'string' ? data.first_mes : '';
+  const tags = Array.isArray(data.tags)
+    ? data.tags.filter((t): t is string => typeof t === 'string')
+    : [];
+
+  return {
+    name,
+    tagline:
+      (typeof data.creator_notes === 'string' && data.creator_notes.slice(0, 42)) ||
+      (description ? description.slice(0, 42) : 'SillyTavern V2 导入角色'),
+    systemPrompt,
+    firstMessage,
+    appearanceTags: tags.slice(0, 6),
+  };
+}
+
+function extractPngCharaText(bytes: Uint8Array): string | null {
+  // Verify PNG signature (8 bytes)
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (bytes.length < 8 || !sig.every((b, i) => bytes[i] === b)) {
+    throw new Error('无效的 PNG 文件');
+  }
+
+  let offset = 8;
+  const decoder = new TextDecoder('latin1');
+
+  while (offset + 12 <= bytes.length) {
+    const length =
+      ((bytes[offset] << 24) |
+        (bytes[offset + 1] << 16) |
+        (bytes[offset + 2] << 8) |
+        bytes[offset + 3]) >>>
+      0;
+    const type = decoder.decode(bytes.subarray(offset + 4, offset + 8));
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+
+    if (dataEnd + 4 > bytes.length) break;
+
+    if (type === 'tEXt') {
+      const chunkData = bytes.subarray(dataStart, dataEnd);
+      const sepIdx = chunkData.indexOf(0);
+      if (sepIdx > 0) {
+        const keyword = decoder.decode(chunkData.subarray(0, sepIdx));
+        if (keyword === 'chara') {
+          const b64 = decoder.decode(chunkData.subarray(sepIdx + 1));
+          const binary = atob(b64);
+          const utf8Bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) {
+            utf8Bytes[i] = binary.charCodeAt(i);
+          }
+          return new TextDecoder('utf-8').decode(utf8Bytes);
+        }
+      }
+    }
+
+    if (type === 'IEND') break;
+    offset = dataEnd + 4;
+  }
+
+  return null;
+}
