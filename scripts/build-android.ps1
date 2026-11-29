@@ -10,7 +10,9 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $OutRoot = Join-Path $RepoRoot 'dist-packages\android'
-$RequiredTargets = @('aarch64-linux-android', 'armv7-linux-androideabi', 'x86_64-linux-android')
+$GenAndroid = Join-Path $RepoRoot 'src-tauri\gen\android'
+$KeystoreProperties = Join-Path $GenAndroid 'keystore.properties'
+$RequiredTargets = @('aarch64-linux-android', 'armv7-linux-androideabi', 'i686-linux-android', 'x86_64-linux-android')
 
 function Find-JavaHome {
     if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
@@ -59,6 +61,29 @@ function Find-AndroidNdk {
     return $null
 }
 
+function Get-Sha256Lower {
+    param([string]$Path)
+    $Stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $Hasher = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $Bytes = $Hasher.ComputeHash($Stream)
+            return ([System.BitConverter]::ToString($Bytes) -replace '-', '').ToLowerInvariant()
+        }
+        finally {
+            $Hasher.Dispose()
+        }
+    }
+    finally {
+        $Stream.Dispose()
+    }
+}
+
+function ConvertTo-JavaPropertyValue {
+    param([string]$Value)
+    return $Value.Replace('\', '\\').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t')
+}
+
 $JavaHome = Find-JavaHome
 $AndroidHome = Find-AndroidSdk
 $NdkHome = Find-AndroidNdk -SdkPath $AndroidHome
@@ -93,14 +118,23 @@ if ($AutoInstallTargets -and $MissingTargets.Count -gt 0) {
     $MissingTargets = @()
 }
 
-$HasSigning = [bool](
+$HasSigningEnv = [bool](
     $env:ANDROID_KEYSTORE_PATH -and
     (Test-Path $env:ANDROID_KEYSTORE_PATH) -and
     $env:ANDROID_KEYSTORE_PASSWORD -and
     $env:ANDROID_KEY_ALIAS -and
     $env:ANDROID_KEY_PASSWORD
 )
-Write-Host ("Signing      : {0}" -f ($(if ($HasSigning) { "Configured ($($env:ANDROID_KEYSTORE_PATH))" } else { 'Unsigned / Debug keystore mode' })))
+$HasSigningFile = Test-Path $KeystoreProperties
+$HasSigning = $HasSigningEnv -or $HasSigningFile
+$SigningStatus = if ($HasSigningEnv) {
+    "Configured ($($env:ANDROID_KEYSTORE_PATH))"
+} elseif ($HasSigningFile) {
+    "Configured ($KeystoreProperties)"
+} else {
+    'Unsigned / Debug keystore mode'
+}
+Write-Host ("Signing      : {0}" -f $SigningStatus)
 
 if ($CheckOnly) {
     exit 0
@@ -120,13 +154,23 @@ $env:Path = "$JavaHome\bin;$AndroidHome\platform-tools;$env:Path"
 
 Push-Location $RepoRoot
 try {
-    $GenAndroid = Join-Path $RepoRoot 'src-tauri\gen\android'
     if (-not (Test-Path $GenAndroid)) {
         Write-Host "`n==> Initializing Tauri Android project..." -ForegroundColor Cyan
         pnpm tauri android init
         if ($LASTEXITCODE -ne 0) {
             throw 'pnpm tauri android init failed.'
         }
+    }
+
+    if ($HasSigningEnv) {
+        $Lines = @(
+            "storeFile=$(ConvertTo-JavaPropertyValue $env:ANDROID_KEYSTORE_PATH.Replace('\', '/'))",
+            "storePassword=$(ConvertTo-JavaPropertyValue $env:ANDROID_KEYSTORE_PASSWORD)",
+            "keyAlias=$(ConvertTo-JavaPropertyValue $env:ANDROID_KEY_ALIAS)",
+            "keyPassword=$(ConvertTo-JavaPropertyValue $env:ANDROID_KEY_PASSWORD)"
+        )
+        [System.IO.File]::WriteAllText($KeystoreProperties, ($Lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding $false))
+        Write-Host ("Signing config written: {0}" -f $KeystoreProperties) -ForegroundColor Green
     }
 
     $BuildArgs = @('tauri', 'android', 'build')
@@ -169,7 +213,7 @@ try {
     }
 
     $SumLines = foreach ($Item in ($Artifacts | Sort-Object -Unique)) {
-        $Hash = (Get-FileHash -Algorithm SHA256 -Path $Item).Hash.ToLowerInvariant()
+        $Hash = Get-Sha256Lower -Path $Item
         "$Hash  $(Split-Path -Leaf $Item)"
     }
     $SumFile = Join-Path $OutRoot 'SHA256SUMS.txt'

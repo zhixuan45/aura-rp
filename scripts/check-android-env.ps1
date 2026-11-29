@@ -32,7 +32,7 @@ $pnpmVer = (pnpm -v 2>$null)
 Test-Check "pnpm" ($LASTEXITCODE -eq 0) ($pnpmVer -join "")
 
 $rustTargets = (rustup target list --installed 2>$null)
-$requiredTargets = @("aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android")
+$requiredTargets = @("aarch64-linux-android", "armv7-linux-androideabi", "i686-linux-android", "x86_64-linux-android")
 foreach ($t in $requiredTargets) {
     $hasTarget = $rustTargets -contains $t
     Test-Check "Rust target $t" $hasTarget $(if ($hasTarget) { "installed" } else { "run: rustup target add $t" })

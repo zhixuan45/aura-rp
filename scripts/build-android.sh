@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_ROOT="$REPO_ROOT/dist-packages/android"
-REQUIRED_TARGETS=("aarch64-linux-android" "armv7-linux-androideabi" "x86_64-linux-android")
+REQUIRED_TARGETS=("aarch64-linux-android" "armv7-linux-androideabi" "i686-linux-android" "x86_64-linux-android")
 
 FORMAT="apk"
 DEBUG_MODE=0

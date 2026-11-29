@@ -34,7 +34,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1 -Bundle all -
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build-android.ps1 -CheckOnly
 ```
-脚本会自动探测 `JAVA_HOME`（Zulu JDK 21）、`ANDROID_HOME`（`%LOCALAPPDATA%\Android\Sdk`）、最新 `NDK_HOME` 及 Rust Android 目标（`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`）。
+脚本会自动探测 `JAVA_HOME`（Zulu JDK 21）、`ANDROID_HOME`（`%LOCALAPPDATA%\Android\Sdk`）、最新 `NDK_HOME` 及 Rust Android 目标（`aarch64-linux-android`、`armv7-linux-androideabi`、`i686-linux-android`、`x86_64-linux-android`）。
 
 ### 构建 Release APK / AAB
 ```powershell
@@ -53,6 +53,7 @@ $env:ANDROID_KEYSTORE_PASSWORD = "your-store-password"
 $env:ANDROID_KEY_ALIAS         = "aura-key"
 $env:ANDROID_KEY_PASSWORD      = "your-key-password"
 ```
+Windows 构建脚本会据此生成 `src-tauri/gen/android/keystore.properties`（已在 `.gitignore` 中排除），Release APK 将输出为 `app-universal-release.apk`。
 产物归档于 `dist-packages/android/`。
 
 ---

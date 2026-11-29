@@ -13,7 +13,7 @@
     "tauri:android:build": "tauri android build",
     "package:win": "powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1 -Bundle all",
     "package:win:portable": "powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1 -Bundle portable",
-    "package:android": "powershell -ExecutionPolicy Bypass -File scripts/build-android.ps1",
+    "package:android": "powershell -ExecutionPolicy Bypass -File scripts/build-android.ps1 -AutoInstallTargets",
     "package:macos": "bash scripts/build-macos.sh",
     "package:linux": "bash scripts/build-linux.sh",
     "package:ios": "bash scripts/build-ios.sh"

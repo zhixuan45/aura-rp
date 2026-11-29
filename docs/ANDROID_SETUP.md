@@ -22,7 +22,7 @@
 若尚未安装 Rust Android 编译目标，请执行：
 
 ```powershell
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 ```
 
 ## 3. 设置环境变量（当前会话或系统环境变量）
