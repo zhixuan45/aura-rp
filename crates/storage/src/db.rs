@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
-use aura_core_types::{
+use mellowlight_core_types::{
     CharacterCard, CoreError, CoreResult, MediaAttachment, MediaCapability, MediaKind,
     MediaProviderConfig, MediaProviderKind, MediaStatus, MemoryBudgetStats, MemoryEntry,
     MemoryTier, Message, MessageBranch, MessageRole, ProviderConfig, ProviderKind, Session,
@@ -1396,7 +1396,7 @@ fn normalize_models_list(primary: &str, models: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use aura_core_types::{MediaKind, MediaStatus, TokenUsage};
+    use mellowlight_core_types::{MediaKind, MediaStatus, TokenUsage};
 
     use super::*;
 
@@ -1595,7 +1595,7 @@ mod tests {
         let attachment = MediaAttachment {
             id: "att-del".into(),
             kind: MediaKind::Illustration,
-            url_or_hash: "aura://demo.png".into(),
+            url_or_hash: "mellowlight://demo.png".into(),
             prompt: "night".into(),
             status: MediaStatus::Ready,
         };
@@ -1852,14 +1852,14 @@ mod tests {
     #[tokio::test]
     async fn file_backed_sqlite_pragmas_and_spaced_path_work() {
         let dir = std::env::temp_dir().join(format!(
-            "aura rp sqlite test {}",
+            "mellowlight sqlite test {}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("aura_rp.db");
+        let db_path = dir.join("mellowlight.db");
         let db_url = format!("sqlite:{}", db_path.to_string_lossy().replace('\\', "/"));
 
         {

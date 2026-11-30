@@ -1,3 +1,4 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CharacterDetailDrawer } from './components/CharacterDetailDrawer';
 import { CharactersView } from './components/CharactersView';
@@ -16,6 +17,7 @@ import {
   deleteSession,
   editMessage,
   getPlatformInfo,
+  isTauriRuntime,
   listCharacters,
   listMediaProviders,
   listMessages,
@@ -41,8 +43,9 @@ import type {
   Session,
   ThemeMode,
 } from './types/models';
+import { getLocalizedAppName } from './utils/appBrand';
 
-const SETTINGS_STORAGE_KEY = 'aura-rp-settings';
+const SETTINGS_STORAGE_KEY = 'mellowlight-settings';
 
 function loadSavedSettings(): AppSettings {
   try {
@@ -101,6 +104,22 @@ export default function App() {
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
+
+  // Sync document and native desktop window title with system locale
+  useEffect(() => {
+    const applyAppName = () => {
+      const appName = getLocalizedAppName();
+      document.title = appName;
+      if (isTauriRuntime() && platform && !platform.isMobile) {
+        getCurrentWindow()
+          .setTitle(appName)
+          .catch(() => {});
+      }
+    };
+    applyAppName();
+    window.addEventListener('languagechange', applyAppName);
+    return () => window.removeEventListener('languagechange', applyAppName);
+  }, [platform]);
 
   // Listen to OS color scheme changes when themePreference === 'system'
   useEffect(() => {
@@ -620,7 +639,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `aura-rp-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = `mellowlight-backup-${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
     URL.revokeObjectURL(url);
     showToast('已导出 JSON 备份文件');

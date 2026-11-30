@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use argon2::Argon2;
 use async_trait::async_trait;
-use aura_core_types::{CoreError, CoreResult, VaultKdfMode, VaultStatus};
+use mellowlight_core_types::{CoreError, CoreResult, VaultKdfMode, VaultStatus};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -468,7 +468,7 @@ fn status_from_inner(inner: &VaultInner) -> VaultStatus {
             .vault_path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "memory://secrets.auravault".to_string()),
+            .unwrap_or_else(|| "memory://secrets.mlvault".to_string()),
     }
 }
 
@@ -603,7 +603,7 @@ fn decrypt_envelope(envelope: &VaultEnvelope, key: &KeyMaterial) -> CoreResult<V
 
 fn write_envelope_atomic(path: &Path, envelope: &VaultEnvelope) -> CoreResult<()> {
     let json = serde_json::to_string_pretty(envelope)?;
-    let tmp_path = path.with_extension("auravault.tmp");
+    let tmp_path = path.with_extension("mlvault.tmp");
     std::fs::write(&tmp_path, json.as_bytes())
         .map_err(|e| CoreError::SecretStore(format!("写入临时密钥库失败: {e}")))?;
     std::fs::rename(&tmp_path, path)
@@ -635,7 +635,7 @@ mod tests {
 
     fn temp_vault_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "aura_vault_test_{tag}_{}",
+            "mellowlight_vault_test_{tag}_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -648,7 +648,7 @@ mod tests {
     #[tokio::test]
     async fn encrypt_decrypt_persistence_roundtrip() {
         let dir = temp_vault_dir("roundtrip");
-        let vault_path = dir.join("secrets.auravault");
+        let vault_path = dir.join("secrets.mlvault");
 
         {
             let vault = EncryptedVaultStore::open(vault_path.clone()).unwrap();
@@ -683,7 +683,7 @@ mod tests {
     #[tokio::test]
     async fn master_password_rekey_lock_unlock_and_wrong_passphrase() {
         let dir = temp_vault_dir("rekey");
-        let vault_path = dir.join("secrets.auravault");
+        let vault_path = dir.join("secrets.mlvault");
         let key_path = dir.join(".vault.key");
 
         let vault = EncryptedVaultStore::open(vault_path.clone()).unwrap();
@@ -732,12 +732,12 @@ mod tests {
         let dir_a = temp_vault_dir("export_a");
         let dir_b = temp_vault_dir("import_b");
 
-        let vault_a = EncryptedVaultStore::open(dir_a.join("secrets.auravault")).unwrap();
+        let vault_a = EncryptedVaultStore::open(dir_a.join("secrets.mlvault")).unwrap();
         vault_a.set_secret("provider:openai", "sk-proj-abc").await.unwrap();
         vault_a.set_master_password(None, Some("sync-pass-99")).unwrap();
         let envelope_json = vault_a.export_encrypted_envelope().unwrap();
 
-        let vault_b = EncryptedVaultStore::open(dir_b.join("secrets.auravault")).unwrap();
+        let vault_b = EncryptedVaultStore::open(dir_b.join("secrets.mlvault")).unwrap();
         assert!(vault_b
             .import_encrypted_envelope(&envelope_json, Some("bad-pass"))
             .is_err());

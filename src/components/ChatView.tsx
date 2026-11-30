@@ -194,7 +194,7 @@ export function ChatView({
                 <div className="px-2.5 py-1.5 text-[11px] font-medium text-slate-400 dark:text-slate-500">
                   主力模型切换 (供应商列表)
                 </div>
-                <div className="max-h-72 space-y-1.5 overflow-y-auto aura-scroll">
+                <div className="max-h-72 space-y-1.5 overflow-y-auto ml-scroll">
                   {providers
                     .filter((p) => p.enabled)
                     .sort((a, b) => a.priority - b.priority)
@@ -279,7 +279,7 @@ export function ChatView({
       </header>
 
       {/* Message Stream */}
-      <div className="aura-scroll flex-1 overflow-y-auto px-3 py-4 md:px-6">
+      <div className="ml-scroll flex-1 overflow-y-auto px-3 py-4 md:px-6">
         <div className="mx-auto max-w-3xl space-y-4">
           {messages.map((msg) => {
             const isUser = msg.role === 'user';
@@ -369,7 +369,7 @@ export function ChatView({
                         </div>
                       </div>
                     ) : (
-                      <div className="aura-markdown">
+                      <div className="ml-markdown">
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>
                           {activeBranch.content}
                         </ReactMarkdown>

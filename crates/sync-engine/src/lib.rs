@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use aura_core_types::{CoreError, CoreResult};
+use mellowlight_core_types::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn content_addressed_store_sha256_roundtrip() {
         let store = ContentAddressedStore::in_memory();
-        let payload = b"aura-rp binary media illustration payload";
+        let payload = b"mellowlight binary media illustration payload";
         let hash = store.put_bytes(payload).unwrap();
         assert_eq!(hash.len(), 64);
         assert!(store.has_blob(&hash).unwrap());
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn content_addressed_store_disk_roundtrip() {
         let temp_dir = std::env::temp_dir().join(format!(
-            "aura_sync_test_{}",
+            "mellowlight_sync_test_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

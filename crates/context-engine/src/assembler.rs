@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use aura_core_types::{
+use mellowlight_core_types::{
     CacheActivityMode, CharacterCard, ChatMessage, ChatRequest, MemoryEntry, MemoryTier, Message,
 };
 
@@ -319,7 +319,7 @@ impl ContextAssembler {
 
 #[cfg(test)]
 mod tests {
-    use aura_core_types::{MessageBranch, MessageRole};
+    use mellowlight_core_types::{MessageBranch, MessageRole};
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
 

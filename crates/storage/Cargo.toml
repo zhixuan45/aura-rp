@@ -1,10 +1,10 @@
 [package]
-name = "aura-storage"
+name = "mellowlight-storage"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-aura-core-types.workspace = true
+mellowlight-core-types.workspace = true
 argon2 = "0.5"
 async-trait.workspace = true
 base64 = "0.22"

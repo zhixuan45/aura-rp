@@ -36,7 +36,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
   const [currentPass, setCurrentPass] = useState('');
   const [newPass, setNewPass] = useState('');
 
-  // Import .auravault modal/inline
+  // Import .mlvault modal/inline
   const [importOpen, setImportOpen] = useState(false);
   const [importJson, setImportJson] = useState('');
   const [importPass, setImportPass] = useState('');
@@ -72,10 +72,10 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `aura-secrets-${new Date().toISOString().slice(0, 10)}.auravault`;
+      a.download = `mellowlight-secrets-${new Date().toISOString().slice(0, 10)}.mlvault`;
       a.click();
       URL.revokeObjectURL(url);
-      onShowToast('已导出 .auravault 加密包（可直接迁移到 Windows / Android）');
+      onShowToast('已导出 .mlvault 加密包（可直接迁移到 Windows / Android）');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '导出失败');
     } finally {
@@ -89,7 +89,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
       setImportJson(text);
       setImportOpen(true);
     } catch {
-      setErrorMsg('读取 .auravault 文件失败');
+      setErrorMsg('读取 .mlvault 文件失败');
     }
   };
 
@@ -129,7 +129,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
             </div>
 
             <p className="text-[11px] text-slate-400 dark:text-slate-500">
-              存储路径：{status?.vaultPath ?? 'AppLocalData/aura-rp/secrets.auravault'}（Windows 与 Android 行为完全一致）
+              存储路径：{status?.vaultPath ?? 'AppLocalData/mellowlight/secrets.mlvault'}（Windows 与 Android 行为完全一致）
             </p>
           </div>
 
@@ -256,7 +256,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
           </div>
         )}
 
-        {/* .auravault Export / Import migration */}
+        {/* .mlvault Export / Import migration */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E7EB] pt-3 dark:border-[#2e3239]">
           <span className="text-xs text-slate-600 dark:text-slate-300">
             跨设备加密迁移（Windows ↔ Android 密钥同步）
@@ -265,7 +265,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".auravault,.json"
+              accept=".mlvault,.json"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -280,7 +280,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
               className="inline-flex items-center gap-1 rounded-lg border border-[#E5E7EB] px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-[#F7F8FA] disabled:opacity-45 dark:border-[#343840] dark:text-slate-200 dark:hover:bg-white/5"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>导出 .auravault 加密包</span>
+              <span>导出 .mlvault 加密包</span>
             </button>
             <button
               type="button"
@@ -288,7 +288,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
               className="inline-flex items-center gap-1 rounded-lg border border-[#E5E7EB] px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-[#F7F8FA] dark:border-[#343840] dark:text-slate-200 dark:hover:bg-white/5"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span>导入 .auravault 加密包</span>
+              <span>导入 .mlvault 加密包</span>
             </button>
           </div>
         </div>
@@ -299,7 +299,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
               rows={3}
               value={importJson}
               onChange={(e) => setImportJson(e.target.value)}
-              placeholder="粘贴 .auravault 加密包 JSON 内容…"
+              placeholder="粘贴 .mlvault 加密包 JSON 内容…"
               className="w-full rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] p-2.5 font-mono text-[11px] text-slate-800 outline-none dark:border-[#343840] dark:bg-[#2b2e34] dark:text-slate-100"
             />
             <div className="flex flex-wrap items-center gap-2">
@@ -330,7 +330,7 @@ export function VaultSecurityPanel({ onShowToast }: VaultSecurityPanelProps) {
                     setImportJson('');
                     setImportPass('');
                     return res;
-                  }, '已导入并合并 .auravault 加密包')
+                  }, '已导入并合并 .mlvault 加密包')
                 }
                 className="bg-accent rounded-lg px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-45"
               >

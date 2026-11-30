@@ -1,24 +1,24 @@
 [package]
-name = "aura-rp"
+name = "mellowlight"
 version = "0.1.0"
-description = "Aura RP - Cross-platform AI Roleplay Desktop & Mobile Client"
-authors = ["Aura RP Team"]
+description = "Mellowlight - Cross-platform AI Roleplay Desktop & Mobile Client"
+authors = ["Mellowlight Team"]
 edition = "2021"
 
 [lib]
-name = "aura_rp_lib"
+name = "mellowlight_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-aura-core-types = { path = "../crates/core-types" }
-aura-gateway = { path = "../crates/gateway" }
-aura-storage = { path = "../crates/storage" }
-aura-context-engine = { path = "../crates/context-engine" }
-aura-media-pipeline = { path = "../crates/media-pipeline" }
-aura-sync-engine = { path = "../crates/sync-engine" }
+mellowlight-core-types = { path = "../crates/core-types" }
+mellowlight-gateway = { path = "../crates/gateway" }
+mellowlight-storage = { path = "../crates/storage" }
+mellowlight-context-engine = { path = "../crates/context-engine" }
+mellowlight-media-pipeline = { path = "../crates/media-pipeline" }
+mellowlight-sync-engine = { path = "../crates/sync-engine" }
 
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
@@ -31,3 +31,10 @@ async-trait = "0.1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # Desktop-only dependencies can be placed here if needed in future.
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

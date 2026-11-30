@@ -1,4 +1,4 @@
-use aura_core_types::{
+use mellowlight_core_types::{
     CacheActivityMode, CharacterCard, CharacterDraftRequest, CharacterDraftResult, ChatMessage,
     ChatRequest, CoreError, CoreResult, MessageRole, WorldInfoDraft,
 };
@@ -891,7 +891,7 @@ mod tests {
             generate_world_info: true,
             generate_appearance_tags: true,
             refine_instruction: Some("保留冷色调".into()),
-            current_draft: Some(aura_core_types::CharacterDraftSnapshot {
+            current_draft: Some(mellowlight_core_types::CharacterDraftSnapshot {
                 name: "白露".into(),
                 tagline: "旧街学徒".into(),
                 system_prompt: "旧提示词".into(),

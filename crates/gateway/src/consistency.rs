@@ -1,4 +1,4 @@
-use aura_core_types::{
+use mellowlight_core_types::{
     ChatMessage, ChatRequest, ConsistencyReport, ConsistencyWorkflowConfig, DialogueQuoteStyle,
     MessageRole, ModelFamily, ModelProfileCalibration, ModelTuningProfile, ProviderConfig,
     ProviderKind, TargetLength,
@@ -503,7 +503,7 @@ fn contains_cjk(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use aura_core_types::{CacheActivityMode, ProviderKind};
+    use mellowlight_core_types::{CacheActivityMode, ProviderKind};
 
     use super::*;
 

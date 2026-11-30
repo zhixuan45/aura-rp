@@ -1,4 +1,4 @@
-use aura_core_types::{CharacterCard, CoreError, CoreResult};
+use mellowlight_core_types::{CharacterCard, CoreError, CoreResult};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::Utc;

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use aura_core_types::{
+use mellowlight_core_types::{
     CacheActivityMode, ChatChunk, ChatMessage, ChatRequest, CoreError, CoreResult, MessageRole,
     ProviderConfig, TokenUsage,
 };

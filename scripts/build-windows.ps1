@@ -58,11 +58,11 @@ try {
 
     if ($Bundle -eq 'portable' -or $Bundle -eq 'all') {
         New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
-        $ExeSrc = Join-Path $ReleaseDir 'aura-rp.exe'
+        $ExeSrc = Join-Path $ReleaseDir 'mellowlight.exe'
         if (-not (Test-Path $ExeSrc)) {
             throw "Expected compiled executable not found: $ExeSrc"
         }
-        $ExeDst = Join-Path $PortableDir 'aura-rp.exe'
+        $ExeDst = Join-Path $PortableDir 'mellowlight.exe'
         Copy-Item -Force $ExeSrc $ExeDst
         $Artifacts += $ExeDst
 

@@ -1,24 +1,24 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aura_context_engine::{
+use mellowlight_context_engine::{
     build_character_agent_prompt, build_short_term_distill_prompt, distill_messages_fallback,
     parse_character_agent_json_with_model, parse_distill_result, promote_and_prune_memories,
     ContextAssembler,
 };
-use aura_core_types::{
+use mellowlight_core_types::{
     CacheActivityMode, CharacterCard, CharacterDraftRequest, CharacterDraftResult, ChatMessage,
     ChatRequest, ConsistencyPreviewResult, ConsistencyWorkflowConfig, CoreResult, MediaAttachment,
     MediaKind, MediaProviderConfig, MediaStatus, MemoryBudgetStats, MemoryEntry, MemoryTier,
     Message, MessageBranch, MessageRole, ModelFamily, PlatformInfo, ProviderConfig, ProviderKind,
     ProviderTestResult, Session, TokenUsage, VaultStatus,
 };
-use aura_gateway::{
+use mellowlight_gateway::{
     compile_request_for_provider, detect_model_family, normalize_response,
     normalize_response_for_provider, FailoverRouter,
 };
-use aura_media_pipeline::MediaJob;
-use aura_storage::{Database, SecretStore};
+use mellowlight_media_pipeline::MediaJob;
+use mellowlight_storage::{Database, SecretStore};
 use futures_util::StreamExt;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -362,7 +362,7 @@ pub async fn create_session(
                 id: format!("br-{}", Uuid::new_v4()),
                 content: character.first_message,
                 media_attachments: vec![],
-                model_used: Some("Aura RP".into()),
+                model_used: Some("Mellowlight".into()),
                 token_usage: None,
                 created_at: now,
             }],

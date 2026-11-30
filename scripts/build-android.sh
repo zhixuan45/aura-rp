@@ -8,6 +8,7 @@ REQUIRED_TARGETS=("aarch64-linux-android" "armv7-linux-androideabi" "i686-linux-
 
 FORMAT="apk"
 DEBUG_MODE=0
+UNIVERSAL=0
 AUTO_INSTALL_TARGETS=0
 CHECK_ONLY=0
 
@@ -19,6 +20,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --debug)
       DEBUG_MODE=1
+      shift
+      ;;
+    --universal)
+      UNIVERSAL=1
       shift
       ;;
     --auto-install-targets)
@@ -86,7 +91,7 @@ JAVA_HOME_VAL="$(detect_java_home || true)"
 ANDROID_HOME_VAL="$(detect_android_home || true)"
 NDK_HOME_VAL="$(detect_ndk_home "$ANDROID_HOME_VAL" || true)"
 
-echo "=== Aura RP Android Build Check ==="
+echo "=== Mellowlight Android Build Check ==="
 echo "JAVA_HOME    : ${JAVA_HOME_VAL:-MISSING}"
 echo "ANDROID_HOME : ${ANDROID_HOME_VAL:-MISSING}"
 echo "NDK_HOME     : ${NDK_HOME_VAL:-MISSING}"
@@ -134,6 +139,9 @@ BUILD_ARGS=(tauri android build)
 if [[ $DEBUG_MODE -eq 1 ]]; then
   BUILD_ARGS+=(--debug)
 fi
+if [[ $UNIVERSAL -eq 0 ]]; then
+  BUILD_ARGS+=(--split-per-abi)
+fi
 if [[ "$FORMAT" == "apk" ]]; then
   BUILD_ARGS+=(--apk)
 elif [[ "$FORMAT" == "aab" ]]; then
@@ -143,6 +151,7 @@ fi
 pnpm "${BUILD_ARGS[@]}"
 
 mkdir -p "$OUT_ROOT"
+rm -f "$OUT_ROOT"/*.apk "$OUT_ROOT"/*.aab
 OUTPUT_BASE="$REPO_ROOT/src-tauri/gen/android/app/build/outputs"
 FOUND=0
 

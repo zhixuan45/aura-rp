@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use aura_core_types::{
+use mellowlight_core_types::{
     CacheActivityMode, ChatMessage, ChatRequest, CoreError, CoreResult, LONG_TERM_MEMORY_MAX_BYTES,
     MemoryBudgetStats, MemoryEntry, MemoryTier, Message, MessageRole, SHORT_TERM_MEMORY_MAX_BYTES,
 };
@@ -864,7 +864,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use aura_core_types::MessageBranch;
+    use mellowlight_core_types::MessageBranch;
 
     use super::*;
 

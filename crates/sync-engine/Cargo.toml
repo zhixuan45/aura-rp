@@ -1,10 +1,10 @@
 [package]
-name = "aura-sync-engine"
+name = "mellowlight-sync-engine"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-aura-core-types.workspace = true
+mellowlight-core-types.workspace = true
 async-trait.workspace = true
 hex.workspace = true
 serde.workspace = true

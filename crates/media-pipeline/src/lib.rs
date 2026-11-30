@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use aura_core_types::{CoreError, CoreResult, MediaAttachment, MediaKind, MediaStatus};
+use mellowlight_core_types::{CoreError, CoreResult, MediaAttachment, MediaKind, MediaStatus};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -110,7 +110,7 @@ impl ImageGenProvider for MockImageGenProvider {
         _reference_images: &[String],
         job_id: &str,
     ) -> CoreResult<String> {
-        Ok(format!("aura://media/illustration/{job_id}.png"))
+        Ok(format!("mellowlight://media/illustration/{job_id}.png"))
     }
 }
 
@@ -125,7 +125,7 @@ impl PvComposer for MockPvComposer {
         _script: &str,
         job_id: &str,
     ) -> CoreResult<String> {
-        Ok(format!("aura://media/pv/{job_id}.mp4"))
+        Ok(format!("mellowlight://media/pv/{job_id}.mp4"))
     }
 }
 
@@ -243,7 +243,7 @@ impl MediaPipeline {
                     .compose_pv(&job.source_media_urls, &prompt, &job.id)
                     .await?
             }
-            MediaKind::Voice => format!("aura://media/voice/{}.wav", job.id),
+            MediaKind::Voice => format!("mellowlight://media/voice/{}.wav", job.id),
         };
 
         Ok(MediaAttachment {
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(ready.status, MediaStatus::Ready);
         assert_eq!(
             ready.attachment.unwrap().url_or_hash,
-            "aura://media/pv/pv-1.mp4"
+            "mellowlight://media/pv/pv-1.mp4"
         );
     }
 
@@ -350,7 +350,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(reference_images.to_vec());
-            Ok(format!("aura://media/illustration/{job_id}.png"))
+            Ok(format!("mellowlight://media/illustration/{job_id}.png"))
         }
     }
 

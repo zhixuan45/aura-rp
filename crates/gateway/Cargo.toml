@@ -1,10 +1,10 @@
 [package]
-name = "aura-gateway"
+name = "mellowlight-gateway"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-aura-core-types.workspace = true
+mellowlight-core-types.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true

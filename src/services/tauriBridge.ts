@@ -1153,7 +1153,7 @@ function currentDemoVaultStatus(): VaultStatus {
     secretCount,
     cipher: 'XChaCha20-Poly1305',
     kdf: demoVaultPassword ? 'argon2id' : 'deviceKey',
-    vaultPath: 'AppLocalData/aura-rp/secrets.auravault',
+    vaultPath: 'AppLocalData/mellowlight/secrets.mlvault',
   };
 }
 
@@ -1213,8 +1213,8 @@ export async function exportEncryptedVault(): Promise<string> {
     version: 1,
     cipher: 'XChaCha20-Poly1305',
     kdf: demoVaultPassword ? 'argon2id' : 'deviceKey',
-    saltB64: btoa('aura-rp-demo-salt-16b'),
-    nonceB64: btoa('aura-rp-demo-nonce-24bytes'),
+    saltB64: btoa('mellowlight-demo-salt-16b'),
+    nonceB64: btoa('mellowlight-demo-nonce-24bytes'),
     ciphertextB64: btoa(
       unescape(encodeURIComponent(JSON.stringify(demoApiKeys))),
     ),
@@ -1237,10 +1237,10 @@ export async function importEncryptedVault(
   try {
     parsed = JSON.parse(envelopeJson) as Record<string, unknown>;
   } catch {
-    throw new Error('无效的 .auravault 加密包 JSON');
+    throw new Error('无效的 .mlvault 加密包 JSON');
   }
   if (parsed.kdf === 'argon2id' && !passphrase?.trim()) {
-    throw new Error('该 .auravault 包受 Argon2id 主密码保护，请输入解锁密码');
+    throw new Error('该 .mlvault 包受 Argon2id 主密码保护，请输入解锁密码');
   }
   if (typeof parsed.ciphertextB64 === 'string') {
     try {
@@ -1387,7 +1387,7 @@ export async function previewConsistencyWorkflow(options?: {
     : '';
 
   const compiledSystemExcerpt = preferXml
-    ? `<aura_contract>\n  <character>${charName}</character>\n  <model>${effectiveModelId}</model>\n  <language>${demoConsistencyConfig.enforceLanguage}</language>\n  <length>${lengthHint}</length>\n  <dialogue_style>${quoteHint}</dialogue_style>\n  <rules>${demoConsistencyConfig.forbidOoc ? '禁止OOC与代写用户动作' : '标准RP'}</rules>${customSectionXml}\n</aura_contract>`
+    ? `<mellowlight_contract>\n  <character>${charName}</character>\n  <model>${effectiveModelId}</model>\n  <language>${demoConsistencyConfig.enforceLanguage}</language>\n  <length>${lengthHint}</length>\n  <dialogue_style>${quoteHint}</dialogue_style>\n  <rules>${demoConsistencyConfig.forbidOoc ? '禁止OOC与代写用户动作' : '标准RP'}</rules>${customSectionXml}\n</mellowlight_contract>`
     : `【统一人设契约 · ${charName} (${effectiveModelId})】\n- 输出语言：${demoConsistencyConfig.enforceLanguage}\n- 篇幅目标：${lengthHint}\n- 引号规范：${quoteHint}\n- 深度-1 锚点：${injectAnchor ? '已注入角色口吻巩固锚点' : '未注入'}${customSectionMd}`;
 
   const rawSample =

@@ -18,7 +18,7 @@ pub fn run() {
 
             let db_url = match &app_data_dir {
                 Some(dir) => {
-                    let db_path = dir.join("aura_rp.db");
+                    let db_path = dir.join("mellowlight.db");
                     format!("sqlite:{}", db_path.to_string_lossy().replace('\\', "/"))
                 }
                 None => "sqlite::memory:".to_string(),
@@ -69,5 +69,5 @@ pub fn run() {
             commands::delete_memory_entry,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Aura RP tauri application");
+        .expect("error while running Mellowlight tauri application");
 }

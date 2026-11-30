@@ -38,7 +38,7 @@ export function CharactersView({
   };
 
   return (
-    <div className="aura-scroll flex-1 overflow-y-auto bg-[#F7F8FA] dark:bg-[#0f1419]">
+    <div className="ml-scroll flex-1 overflow-y-auto bg-[#F7F8FA] dark:bg-[#0f1419]">
       <div className="pt-safe mx-auto max-w-5xl px-4 py-5 md:px-8 md:py-7">
         {/* Header */}
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">

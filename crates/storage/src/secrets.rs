@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use aura_core_types::{CoreError, CoreResult};
+use mellowlight_core_types::{CoreError, CoreResult};
 
 use crate::vault::EncryptedVaultStore;
 

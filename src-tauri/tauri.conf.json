@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Aura RP",
+  "productName": "Mellowlight",
   "version": "0.1.0",
-  "identifier": "com.aurarp.app",
+  "identifier": "com.mellowlight.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Aura RP",
+        "title": "Mellowlight",
         "width": 1160,
         "height": 760,
         "minWidth": 380,

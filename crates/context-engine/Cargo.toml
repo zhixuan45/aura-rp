@@ -1,10 +1,10 @@
 [package]
-name = "aura-context-engine"
+name = "mellowlight-context-engine"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-aura-core-types.workspace = true
+mellowlight-core-types.workspace = true
 base64.workspace = true
 chrono.workspace = true
 regex.workspace = true

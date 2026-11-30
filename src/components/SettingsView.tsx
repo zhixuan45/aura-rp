@@ -43,6 +43,7 @@ import type {
   ThemePreference,
 } from '../types/models';
 import { ConsistencyWorkflowPanel } from './ConsistencyWorkflowPanel';
+import { getLocalizedAppName } from '../utils/appBrand';
 import { MediaProvidersSection } from './MediaProvidersSection';
 import { ProviderModelsRow } from './ProviderModelsRow';
 import { VaultSecurityPanel } from './VaultSecurityPanel';
@@ -88,7 +89,7 @@ const CATEGORIES: Array<{
   { id: 'security', label: '权限与安全', icon: Shield },
   { id: 'sync', label: '多端同步', icon: RefreshCw },
   { id: 'palette', label: '主题调色盘', icon: Palette },
-  { id: 'about', label: '关于 Aura RP', icon: Info },
+  { id: 'about', label: `关于 ${getLocalizedAppName()}`, icon: Info },
 ];
 
 const ACCENT_THEMES: Array<{
@@ -243,7 +244,7 @@ export function SettingsView({
           </h1>
         </div>
 
-        <nav className="aura-scroll flex-1 space-y-1 overflow-y-auto px-2.5 py-3">
+        <nav className="ml-scroll flex-1 space-y-1 overflow-y-auto px-2.5 py-3">
           {CATEGORIES.map(({ id, label, icon: Icon }) => {
             const active = activeCategory === id;
             return (
@@ -294,7 +295,7 @@ export function SettingsView({
           </h2>
         </div>
 
-        <div className="aura-scroll flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6">
+        <div className="ml-scroll flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6">
           <div className="mx-auto max-w-3xl space-y-5">
             <h1 className="hidden text-lg font-semibold text-slate-900 md:block dark:text-slate-100">
               {currentCategoryLabel}
@@ -459,8 +460,8 @@ export function SettingsView({
                       label="剧情插画与 PV 自动归档位置"
                       subtitle={
                         platform?.isMobile
-                          ? '/data/user/0/com.aurarp.app/files/media/'
-                          : 'AppLocalData\\aura-rp\\media\\'
+                          ? '/data/user/0/com.mellowlight.app/files/media/'
+                          : 'AppLocalData\\mellowlight\\media\\'
                       }
                       last
                     >
@@ -1101,7 +1102,7 @@ export function SettingsView({
                         sync: { ...settings.sync, webdavUrl: e.target.value },
                       })
                     }
-                    placeholder="WebDAV 地址，例如 https://dav.example.com/aura-rp/"
+                    placeholder="WebDAV 地址，例如 https://dav.example.com/mellowlight/"
                     className="w-full rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-3 py-2 text-xs text-slate-800 outline-none dark:border-[#343840] dark:bg-[#2b2e34] dark:text-slate-100"
                   />
                   <input
@@ -1159,16 +1160,16 @@ export function SettingsView({
               </div>
             )}
 
-            {/* 9. 关于 Aura RP */}
+            {/* 关于应用 */}
             {activeCategory === 'about' && (
               <SettingsCard className="p-5">
                 <div className="flex items-center gap-3.5">
                   <div className="bg-accent flex h-12 w-12 items-center justify-center rounded-2xl text-lg font-bold text-white shadow-sm">
-                    A
+                    M
                   </div>
                   <div>
                     <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                      Aura RP
+                      {getLocalizedAppName()}
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       版本 {platform?.appVersion ?? '0.1.0'} ·{' '}
@@ -1178,9 +1179,9 @@ export function SettingsView({
                 </div>
                 <div className="mt-4 space-y-2 border-t border-[#E5E7EB] pt-4 text-xs leading-relaxed text-slate-600 dark:border-[#2e3239] dark:text-slate-300">
                   <p>
-                    运行内核：Rust Core Workspace (<code>aura-gateway</code> /{' '}
-                    <code>aura-storage</code> / <code>aura-context-engine</code> /{' '}
-                    <code>aura-media-pipeline</code> / <code>aura-sync-engine</code>)
+                    运行内核：Rust Core Workspace (<code>mellowlight-gateway</code> /{' '}
+                    <code>mellowlight-storage</code> / <code>mellowlight-context-engine</code> /{' '}
+                    <code>mellowlight-media-pipeline</code> / <code>mellowlight-sync-engine</code>)
                   </p>
                   <p>
                     当前平台：{platform ? `${platform.os} (${platform.arch})` : '检测中…'} ·

@@ -1,7 +1,7 @@
-﻿# Aura RP Android Build Environment Verification Script (Windows)
+﻿# Mellowlight Android Build Environment Verification Script (Windows)
 $ErrorActionPreference = "Continue"
 
-Write-Host "=== Aura RP Android 环境检查 ===" -ForegroundColor Cyan
+Write-Host "=== Mellowlight Android 环境检查 ===" -ForegroundColor Cyan
 
 $expectedJava = "C:\Program Files\Zulu\zulu-21"
 $expectedSdk  = "C:\Users\JuziD\AppData\Local\Android\Sdk"

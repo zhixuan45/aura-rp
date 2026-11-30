@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use aura_core_types::{CoreError, CoreResult};
+use mellowlight_core_types::{CoreError, CoreResult};
 use governor::clock::DefaultClock;
 use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter as GovLimiter};

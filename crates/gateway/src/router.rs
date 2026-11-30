@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aura_core_types::{
+use mellowlight_core_types::{
     ChatChunk, ChatRequest, ConsistencyWorkflowConfig, CoreError, CoreResult, ProviderConfig,
     ProviderKind, TokenUsage,
 };
@@ -364,7 +364,7 @@ impl FailoverRouter {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use aura_core_types::{CacheActivityMode, ChatMessage, MessageRole, ProviderKind};
+    use mellowlight_core_types::{CacheActivityMode, ChatMessage, MessageRole, ProviderKind};
     use async_trait::async_trait;
 
     use super::*;
@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn compile_request_orders_static_prefix_before_persona_and_injects_dynamic_context_at_tail() {
-        use aura_core_types::ModelTuningProfile;
+        use mellowlight_core_types::ModelTuningProfile;
 
         use crate::consistency::model_tuning_key;
 

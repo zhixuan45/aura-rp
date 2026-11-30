@@ -2,6 +2,7 @@ param(
     [ValidateSet('apk', 'aab', 'both')]
     [string]$Format = 'apk',
     [switch]$Debug,
+    [switch]$Universal,
     [switch]$AutoInstallTargets,
     [switch]$CheckOnly
 )
@@ -88,7 +89,7 @@ $JavaHome = Find-JavaHome
 $AndroidHome = Find-AndroidSdk
 $NdkHome = Find-AndroidNdk -SdkPath $AndroidHome
 
-Write-Host '=== Aura RP Android Build Check ===' -ForegroundColor Cyan
+Write-Host '=== Mellowlight Android Build Check ===' -ForegroundColor Cyan
 Write-Host ("JAVA_HOME    : {0}" -f ($(if ($JavaHome) { $JavaHome } else { 'MISSING' })))
 Write-Host ("ANDROID_HOME : {0}" -f ($(if ($AndroidHome) { $AndroidHome } else { 'MISSING' })))
 Write-Host ("NDK_HOME     : {0}" -f ($(if ($NdkHome) { $NdkHome } else { 'MISSING' })))
@@ -177,6 +178,9 @@ try {
     if ($Debug) {
         $BuildArgs += '--debug'
     }
+    if (-not $Universal) {
+        $BuildArgs += '--split-per-abi'
+    }
     if ($Format -eq 'apk') {
         $BuildArgs += '--apk'
     } elseif ($Format -eq 'aab') {
@@ -190,11 +194,14 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
+    Remove-Item -Path (Join-Path $OutRoot '*.apk'), (Join-Path $OutRoot '*.aab') -ErrorAction SilentlyContinue
     $AndroidOutBase = Join-Path $GenAndroid 'app\build\outputs'
     $Artifacts = @()
 
     if ($Format -eq 'apk' -or $Format -eq 'both') {
-        Get-ChildItem -Path $AndroidOutBase -Recurse -Filter '*.apk' -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-ChildItem -Path $AndroidOutBase -Recurse -Filter '*.apk' -ErrorAction SilentlyContinue | Where-Object {
+            $Universal -or $_.FullName -notmatch '\\apk\\universal\\'
+        } | ForEach-Object {
             $Dst = Join-Path $OutRoot $_.Name
             Copy-Item -Force $_.FullName $Dst
             $Artifacts += $Dst

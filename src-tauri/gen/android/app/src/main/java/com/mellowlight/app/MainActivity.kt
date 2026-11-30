@@ -1,4 +1,4 @@
-package com.aurarp.app
+package com.mellowlight.app
 
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge

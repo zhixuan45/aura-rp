@@ -16,12 +16,12 @@ version = "0.1.0"
 license = "MIT"
 
 [workspace.dependencies]
-aura-core-types = { path = "crates/core-types" }
-aura-gateway = { path = "crates/gateway" }
-aura-storage = { path = "crates/storage" }
-aura-context-engine = { path = "crates/context-engine" }
-aura-media-pipeline = { path = "crates/media-pipeline" }
-aura-sync-engine = { path = "crates/sync-engine" }
+mellowlight-core-types = { path = "crates/core-types" }
+mellowlight-gateway = { path = "crates/gateway" }
+mellowlight-storage = { path = "crates/storage" }
+mellowlight-context-engine = { path = "crates/context-engine" }
+mellowlight-media-pipeline = { path = "crates/media-pipeline" }
+mellowlight-sync-engine = { path = "crates/sync-engine" }
 
 async-trait = "0.1"
 base64 = "0.22"

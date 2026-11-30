@@ -393,7 +393,7 @@ export function CharacterCreatorModal({
         />
 
         {/* Modal Body */}
-        <div className="aura-scroll flex-1 overflow-y-auto p-4 md:p-6">
+        <div className="ml-scroll flex-1 overflow-y-auto p-4 md:p-6">
           {tab === 'agent' && (
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
               {/* Left: Document Input & Agent Controls */}

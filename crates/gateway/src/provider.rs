@@ -1,7 +1,7 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use aura_core_types::{ChatChunk, ChatRequest, CoreResult, TokenUsage};
+use mellowlight_core_types::{ChatChunk, ChatRequest, CoreResult, TokenUsage};
 use futures::Stream;
 
 pub type ChatStream = Pin<Box<dyn Stream<Item = CoreResult<ChatChunk>> + Send>>;

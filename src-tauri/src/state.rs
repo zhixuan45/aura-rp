@@ -3,16 +3,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use aura_core_types::{
+use mellowlight_core_types::{
     CharacterCard, ConsistencyWorkflowConfig, CoreResult, MediaAttachment, MediaCapability,
     MediaKind, MediaProviderConfig, MediaProviderKind, MediaStatus, Message, MessageBranch,
     MessageRole, ProviderConfig, ProviderKind, Session, TokenUsage,
 };
-use aura_media_pipeline::{
+use mellowlight_media_pipeline::{
     ImageGenProvider, MediaJobEvent, MediaPipeline, MediaPipelineHandle, MockPvComposer,
     SimplePromptRefiner,
 };
-use aura_storage::{open_default_vault, Database, EncryptedVaultStore, SecretStore};
+use mellowlight_storage::{open_default_vault, Database, EncryptedVaultStore, SecretStore};
 use tokio::sync::{oneshot, Mutex};
 
 pub fn provider_secret_key(provider_id: &str) -> String {
@@ -87,7 +87,7 @@ impl ImageGenProvider for LocalSceneImageGenProvider {
   <rect x="524" y="48" width="212" height="36" rx="18" fill="#042f2e" fill-opacity="0.86" stroke="#5eead4" stroke-opacity="0.5"/>
   <text x="630" y="71" text-anchor="middle" fill="#ccfbf1" font-family="sans-serif" font-size="13" font-weight="600">{badge_text}</text>
   <rect x="64" y="330" width="672" height="100" rx="16" fill="#0f172a" fill-opacity="0.72" stroke="#5eead4" stroke-opacity="0.35"/>
-  <text x="92" y="372" fill="#ccfbf1" font-family="sans-serif" font-size="20" font-weight="600">Aura 剧情场景插画</text>
+  <text x="92" y="372" fill="#ccfbf1" font-family="sans-serif" font-size="20" font-weight="600">柔光 · 剧情场景插画</text>
   <text x="92" y="404" fill="#99f6e4" font-family="sans-serif" font-size="14">{short_label}</text>
 </svg>"##
         );
@@ -148,7 +148,7 @@ impl AppState {
     pub async fn init(db_url: &str, app_data_dir: Option<PathBuf>) -> CoreResult<Self> {
         let db = Database::connect(db_url).await?;
         let vault = match &app_data_dir {
-            Some(dir) => open_default_vault(dir.join("secrets.auravault"))?,
+            Some(dir) => open_default_vault(dir.join("secrets.mlvault"))?,
             None => Arc::new(EncryptedVaultStore::in_memory()),
         };
         let secrets: Arc<dyn SecretStore> = Arc::clone(&vault) as Arc<dyn SecretStore>;

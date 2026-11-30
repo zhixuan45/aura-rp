@@ -8,6 +8,7 @@ import {
   Users,
 } from 'lucide-react';
 import type { NavTab, ThemeMode } from '../types/models';
+import { getLocalizedAppName } from '../utils/appBrand';
 
 interface NavRailProps {
   activeTab: NavTab;
@@ -45,7 +46,7 @@ export function DesktopNavRail({
     >
       <div className="flex flex-col items-center gap-3">
         <div
-          title="Aura RP"
+          title={getLocalizedAppName()}
           className="bg-accent mb-1 flex h-9 w-9 items-center justify-center rounded-xl text-white shadow-sm"
         >
           <Sparkles className="h-4 w-4" />

@@ -1,6 +1,6 @@
 use std::pin::Pin;
 
-use aura_core_types::{ChatChunk, CoreError, CoreResult};
+use mellowlight_core_types::{ChatChunk, CoreError, CoreResult};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 

@@ -95,7 +95,7 @@ export function SessionList({
       </div>
 
       {/* Conversation Rows */}
-      <div className="aura-scroll flex-1 overflow-y-auto px-2 pb-2">
+      <div className="ml-scroll flex-1 overflow-y-auto px-2 pb-2">
         {filtered.length === 0 ? (
           <div className="px-4 py-12 text-center text-xs text-slate-400 dark:text-slate-500">
             没有匹配的对话
