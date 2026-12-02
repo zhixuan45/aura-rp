@@ -1,4 +1,5 @@
 mod commands;
+mod lan_sync;
 mod state;
 
 use state::AppState;
@@ -73,6 +74,14 @@ pub fn run() {
             commands::update_model_tier_config,
             commands::auto_tune_low_tier_model,
             commands::compile_character_low_tier_guide,
+            commands::get_lan_sync_state,
+            commands::set_lan_sync_config,
+            commands::scan_lan_devices,
+            commands::add_manual_lan_peer,
+            commands::request_lan_pair,
+            commands::respond_lan_pair,
+            commands::unpair_lan_device,
+            commands::sync_with_lan_peer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mellowlight tauri application");

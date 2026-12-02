@@ -108,6 +108,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   sync: {
     crdtEnabled: true,
     lanMdns: true,
+    autoSyncPaired: false,
     webdavUrl: '',
     s3Endpoint: '',
     e2eeEnabled: true,

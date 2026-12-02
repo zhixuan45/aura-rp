@@ -14,6 +14,8 @@ use mellowlight_media_pipeline::{
 use mellowlight_storage::{open_default_vault, Database, EncryptedVaultStore, SecretStore};
 use tokio::sync::{oneshot, Mutex};
 
+use crate::lan_sync::LanSyncService;
+
 pub fn provider_secret_key(provider_id: &str) -> String {
     format!("provider_api_key_{provider_id}")
 }
@@ -124,6 +126,7 @@ pub struct AppState {
     pub rate_limiters: RateLimiterRegistry,
     pub media_pipeline: MediaPipelineHandle,
     pub pending_media: Arc<Mutex<HashMap<String, oneshot::Sender<MediaJobEvent>>>>,
+    pub lan_sync: Arc<LanSyncService>,
 }
 
 impl AppState {
@@ -176,6 +179,8 @@ impl AppState {
             }
         });
 
+        let lan_sync = LanSyncService::start(db.clone(), app_data_dir).await;
+
         let state = Self {
             db,
             vault,
@@ -187,6 +192,7 @@ impl AppState {
             rate_limiters: RateLimiterRegistry::new(),
             media_pipeline,
             pending_media,
+            lan_sync,
         };
         Ok(state)
     }

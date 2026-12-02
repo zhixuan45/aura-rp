@@ -7,6 +7,9 @@ use mellowlight_core_types::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod pairing;
+pub use pairing::*;
+
 #[derive(Clone)]
 pub struct ContentAddressedStore {
     backend: StoreBackend,

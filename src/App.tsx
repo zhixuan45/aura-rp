@@ -28,6 +28,7 @@ import {
   listSessions,
   regenerateMessage,
   sendMessage,
+  setLanSyncConfig,
   subscribeChatEvents,
   switchMessageBranch,
   triggerSceneIllustration,
@@ -205,6 +206,28 @@ export default function App() {
       mounted = false;
     };
   }, [showToast]);
+
+  useEffect(() => {
+    if (!bootstrapped) return;
+    void setLanSyncConfig(
+      settings.sync.lanMdns,
+      settings.sync.autoSyncPaired,
+    ).catch(() => {});
+  }, [bootstrapped, settings.sync.lanMdns, settings.sync.autoSyncPaired]);
+
+  const reloadWorkspaceData = useCallback(async () => {
+    const [chars, sessList] = await Promise.all([
+      listCharacters(),
+      listSessions(),
+    ]);
+    setCharacters(chars);
+    setSessions(sessList);
+    const messageEntries = await Promise.all(
+      sessList.map(async (s) => [s.id, await listMessages(s.id)] as const),
+    );
+    setMessagesBySession(Object.fromEntries(messageEntries));
+    setActiveSessionId((prev) => prev ?? sessList[0]?.id ?? null);
+  }, []);
 
   useEffect(() => {
     if (!bootstrapped) return;
@@ -859,6 +882,7 @@ export default function App() {
             onDeleteMediaProvider={handleDeleteMediaProvider}
             onMoveMediaProviderPriority={handleMoveMediaProviderPriority}
             onExportBackup={handleExportBackup}
+            onDataSynced={reloadWorkspaceData}
             onOpenOnboarding={handleReopenOnboarding}
             onShowToast={showToast}
           />

@@ -45,6 +45,7 @@ import type {
 } from '../types/models';
 import { ConsistencyWorkflowPanel } from './ConsistencyWorkflowPanel';
 import { getLocalizedAppName } from '../utils/appBrand';
+import { LanSyncPanel } from './LanSyncPanel';
 import { MediaProvidersSection } from './MediaProvidersSection';
 import { ModelTierRoutingPanel } from './ModelTierRoutingPanel';
 import { ProviderModelsRow } from './ProviderModelsRow';
@@ -75,6 +76,7 @@ interface SettingsViewProps {
   onDeleteMediaProvider: (providerId: string) => Promise<void>;
   onMoveMediaProviderPriority: (providerId: string, direction: 'up' | 'down') => Promise<void>;
   onExportBackup: () => void;
+  onDataSynced?: () => Promise<void>;
   onOpenOnboarding?: () => void;
   onShowToast: (msg: string) => void;
 }
@@ -146,6 +148,7 @@ export function SettingsView({
   onDeleteMediaProvider,
   onMoveMediaProviderPriority,
   onExportBackup,
+  onDataSynced,
   onOpenOnboarding,
   onShowToast,
 }: SettingsViewProps) {
@@ -1145,72 +1148,12 @@ export function SettingsView({
 
             {/* 7. 多端同步 */}
             {activeCategory === 'sync' && (
-              <div className="space-y-4">
-                <SettingsCard>
-                  <SettingRow
-                    label="Loro CRDT 无冲突状态同步"
-                    subtitle="SHA-256 内容寻址，支持多分支并行合并"
-                  >
-                    <ToggleSwitch
-                      checked={settings.sync.crdtEnabled}
-                      onChange={(v) =>
-                        onUpdateSettings({
-                          sync: { ...settings.sync, crdtEnabled: v },
-                        })
-                      }
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    label="局域网 mDNS 自动发现 (Windows ↔ Android)"
-                    subtitle="同一 Wi-Fi 下免配置秒级同步会话与插画"
-                  >
-                    <ToggleSwitch
-                      checked={settings.sync.lanMdns}
-                      onChange={(v) =>
-                        onUpdateSettings({
-                          sync: { ...settings.sync, lanMdns: v },
-                        })
-                      }
-                    />
-                  </SettingRow>
-                  <SettingRow label="端到端加密 (E2EE)" last>
-                    <ToggleSwitch
-                      checked={settings.sync.e2eeEnabled}
-                      onChange={(v) =>
-                        onUpdateSettings({
-                          sync: { ...settings.sync, e2eeEnabled: v },
-                        })
-                      }
-                    />
-                  </SettingRow>
-                </SettingsCard>
-
-                <SettingsCard className="space-y-3 p-4">
-                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                    云端 WebDAV / S3 备份端点
-                  </div>
-                  <input
-                    value={settings.sync.webdavUrl}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        sync: { ...settings.sync, webdavUrl: e.target.value },
-                      })
-                    }
-                    placeholder="WebDAV 地址，例如 https://dav.example.com/mellowlight/"
-                    className="w-full rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-3 py-2 text-xs text-slate-800 outline-none dark:border-[#343840] dark:bg-[#2b2e34] dark:text-slate-100"
-                  />
-                  <input
-                    value={settings.sync.s3Endpoint}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        sync: { ...settings.sync, s3Endpoint: e.target.value },
-                      })
-                    }
-                    placeholder="S3 / Cloudflare R2 Endpoint（可选）"
-                    className="w-full rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-3 py-2 text-xs text-slate-800 outline-none dark:border-[#343840] dark:bg-[#2b2e34] dark:text-slate-100"
-                  />
-                </SettingsCard>
-              </div>
+              <LanSyncPanel
+                settings={settings}
+                onUpdateSettings={onUpdateSettings}
+                onDataSynced={onDataSynced}
+                onShowToast={onShowToast}
+              />
             )}
 
             {/* 8. 主题调色盘 */}

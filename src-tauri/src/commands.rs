@@ -23,6 +23,7 @@ use mellowlight_gateway::{
 };
 use mellowlight_media_pipeline::MediaJob;
 use mellowlight_storage::{Database, SecretStore};
+use mellowlight_sync_engine::{LanSyncResult, LanSyncSnapshot};
 use futures_util::StreamExt;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -2032,6 +2033,83 @@ pub async fn compile_character_low_tier_guide(
     state
         .db
         .upsert_character(&character)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn get_lan_sync_state(state: State<'_, AppState>) -> Result<LanSyncSnapshot, String> {
+    state.lan_sync.snapshot().map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn set_lan_sync_config(
+    state: State<'_, AppState>,
+    discovery_enabled: bool,
+    auto_sync_paired: bool,
+    device_name: Option<String>,
+) -> Result<LanSyncSnapshot, String> {
+    state
+        .lan_sync
+        .set_config(discovery_enabled, auto_sync_paired, device_name)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn scan_lan_devices(state: State<'_, AppState>) -> Result<LanSyncSnapshot, String> {
+    state.lan_sync.scan_now().await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn add_manual_lan_peer(
+    state: State<'_, AppState>,
+    address: String,
+) -> Result<LanSyncSnapshot, String> {
+    state
+        .lan_sync
+        .add_manual_peer(address)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn request_lan_pair(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<LanSyncSnapshot, String> {
+    state.lan_sync.request_pair(peer_id).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn respond_lan_pair(
+    state: State<'_, AppState>,
+    peer_id: String,
+    accept: bool,
+) -> Result<LanSyncSnapshot, String> {
+    state
+        .lan_sync
+        .respond_pair(peer_id, accept)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn unpair_lan_device(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<LanSyncSnapshot, String> {
+    state.lan_sync.unpair(peer_id).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sync_with_lan_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<LanSyncResult, String> {
+    state
+        .lan_sync
+        .sync_with_peer(peer_id)
         .await
         .map_err(map_err)
 }

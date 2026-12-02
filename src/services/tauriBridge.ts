@@ -14,6 +14,9 @@ import type {
   ChatChunk,
   ConsistencyPreviewResult,
   ConsistencyWorkflowConfig,
+  LanPeerInfo,
+  LanSyncResult,
+  LanSyncSnapshot,
   MediaAttachment,
   MediaProviderConfig,
   MemoryBudgetStats,
@@ -2119,4 +2122,165 @@ function extractPngCharaText(bytes: Uint8Array): string | null {
   }
 
   return null;
+}
+
+const previewLanState: LanSyncSnapshot = {
+  discoveryEnabled: true,
+  autoSyncPaired: false,
+  localDevice: {
+    deviceId: 'preview-local-device',
+    deviceName: '本地预览设备',
+    platform: 'windows',
+    syncPort: 47921,
+    localIp: '127.0.0.1',
+  },
+  peers: [],
+};
+
+function cloneLanSnapshot(): LanSyncSnapshot {
+  return {
+    ...previewLanState,
+    localDevice: { ...previewLanState.localDevice },
+    peers: previewLanState.peers.map((p) => ({ ...p })),
+  };
+}
+
+export async function getLanSyncState(): Promise<LanSyncSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<LanSyncSnapshot>('get_lan_sync_state');
+  }
+  return cloneLanSnapshot();
+}
+
+export async function setLanSyncConfig(
+  discoveryEnabled: boolean,
+  autoSyncPaired: boolean,
+  deviceName?: string,
+): Promise<LanSyncSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<LanSyncSnapshot>('set_lan_sync_config', {
+      discoveryEnabled,
+      autoSyncPaired,
+      deviceName: deviceName ?? null,
+    });
+  }
+  previewLanState.discoveryEnabled = discoveryEnabled;
+  previewLanState.autoSyncPaired = autoSyncPaired;
+  if (deviceName?.trim()) {
+    previewLanState.localDevice.deviceName = deviceName.trim();
+  }
+  return cloneLanSnapshot();
+}
+
+export async function scanLanDevices(): Promise<LanSyncSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<LanSyncSnapshot>('scan_lan_devices');
+  }
+  return cloneLanSnapshot();
+}
+
+export async function addManualLanPeer(address: string): Promise<LanSyncSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<LanSyncSnapshot>('add_manual_lan_peer', { address });
+  }
+  const trimmed = address.trim();
+  if (!trimmed) {
+    throw new Error('请输入设备 IP 地址');
+  }
+  const normalized = trimmed.includes(':') ? trimmed : `${trimmed}:47921`;
+  const now = Date.now();
+  const existing = previewLanState.peers.find((p) => p.address === normalized);
+  if (!existing) {
+    const peer: LanPeerInfo = {
+      deviceId: `preview-peer-${now}`,
+      deviceName: `局域网设备 (${normalized})`,
+      platform: 'android',
+      address: normalized,
+      status: 'discovered',
+      online: true,
+      pairingCode: null,
+      lastSeenAt: now,
+      pairedAt: null,
+      lastSyncedAt: null,
+      lastSyncSummary: null,
+    };
+    previewLanState.peers.push(peer);
+  } else {
+    existing.online = true;
+    existing.lastSeenAt = now;
+  }
+  return cloneLanSnapshot();
+}
+
+export async function requestLanPair(peerId: string): Promise<LanSyncSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<LanSyncSnapshot>('request_lan_pair', { peerId });
+  }
+  const peer = previewLanState.peers.find((p) => p.deviceId === peerId);
+  if (!peer) {
+    throw new Error('未找到设备');
+  }
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  peer.status = 'pairingOutgoing';
+  peer.pairingCode = code;
+  return cloneLanSnapshot();
+}
+
+export async function respondLanPair(
+  peerId: string,
+  accept: boolean,
+): Promise<LanSyncSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<LanSyncSnapshot>('respond_lan_pair', { peerId, accept });
+  }
+  const peer = previewLanState.peers.find((p) => p.deviceId === peerId);
+  if (!peer) {
+    throw new Error('未找到设备');
+  }
+  if (accept) {
+    peer.status = 'paired';
+    peer.pairingCode = null;
+    peer.pairedAt = Date.now();
+  } else {
+    peer.status = 'discovered';
+    peer.pairingCode = null;
+  }
+  return cloneLanSnapshot();
+}
+
+export async function unpairLanDevice(peerId: string): Promise<LanSyncSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<LanSyncSnapshot>('unpair_lan_device', { peerId });
+  }
+  const peer = previewLanState.peers.find((p) => p.deviceId === peerId);
+  if (peer) {
+    peer.status = 'discovered';
+    peer.pairedAt = null;
+    peer.pairingCode = null;
+  }
+  return cloneLanSnapshot();
+}
+
+export async function syncWithLanPeer(peerId: string): Promise<LanSyncResult> {
+  if (isTauriRuntime()) {
+    return invoke<LanSyncResult>('sync_with_lan_peer', { peerId });
+  }
+  const peer = previewLanState.peers.find((p) => p.deviceId === peerId);
+  if (!peer || peer.status !== 'paired') {
+    throw new Error('该设备尚未完成配对，请先配对连接后再同步');
+  }
+  const now = Date.now();
+  const summary = '已同步：角色 0 · 会话 0 · 消息 0 · 记忆 0';
+  peer.lastSyncedAt = now;
+  peer.lastSyncSummary = summary;
+  return {
+    peerId: peer.deviceId,
+    peerName: peer.deviceName,
+    charactersMerged: 0,
+    sessionsMerged: 0,
+    messagesMerged: 0,
+    memoriesMerged: 0,
+    syncedAt: now,
+    summary,
+  };
 }

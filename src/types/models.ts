@@ -241,9 +241,56 @@ export interface MediaApiSettings {
 export interface SyncSettings {
   crdtEnabled: boolean;
   lanMdns: boolean;
+  autoSyncPaired: boolean;
   webdavUrl: string;
   s3Endpoint: string;
   e2eeEnabled: boolean;
+}
+
+export interface LanDeviceIdentity {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  syncPort: number;
+  localIp: string;
+}
+
+export type LanPeerStatus =
+  | 'discovered'
+  | 'pairingOutgoing'
+  | 'pairingIncoming'
+  | 'paired';
+
+export interface LanPeerInfo {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  address: string;
+  status: LanPeerStatus;
+  online: boolean;
+  pairingCode?: string | null;
+  lastSeenAt: number;
+  pairedAt?: number | null;
+  lastSyncedAt?: number | null;
+  lastSyncSummary?: string | null;
+}
+
+export interface LanSyncSnapshot {
+  discoveryEnabled: boolean;
+  autoSyncPaired: boolean;
+  localDevice: LanDeviceIdentity;
+  peers: LanPeerInfo[];
+}
+
+export interface LanSyncResult {
+  peerId: string;
+  peerName: string;
+  charactersMerged: number;
+  sessionsMerged: number;
+  messagesMerged: number;
+  memoriesMerged: number;
+  syncedAt: number;
+  summary: string;
 }
 
 export interface AppSettings {
