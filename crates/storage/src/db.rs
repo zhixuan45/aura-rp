@@ -5,8 +5,8 @@ use std::time::Duration;
 use mellowlight_core_types::{
     CharacterCard, CoreError, CoreResult, MediaAttachment, MediaCapability, MediaKind,
     MediaProviderConfig, MediaProviderKind, MediaStatus, MemoryBudgetStats, MemoryEntry,
-    MemoryTier, Message, MessageBranch, MessageRole, ProviderConfig, ProviderKind, Session,
-    LONG_TERM_MEMORY_MAX_BYTES, SHORT_TERM_MEMORY_MAX_BYTES,
+    MemoryTier, Message, MessageBranch, MessageRole, ModelRateLimitConfig, ProviderConfig,
+    ProviderKind, Session, LONG_TERM_MEMORY_MAX_BYTES, SHORT_TERM_MEMORY_MAX_BYTES,
 };
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
@@ -326,10 +326,13 @@ impl Database {
                 avatar TEXT NOT NULL,
                 tagline TEXT NOT NULL,
                 system_prompt TEXT NOT NULL,
+                low_tier_prompt TEXT NOT NULL DEFAULT '',
                 first_message TEXT NOT NULL,
                 appearance_tags_json TEXT NOT NULL,
                 reference_images_json TEXT NOT NULL DEFAULT '[]',
                 world_info_ids_json TEXT NOT NULL,
+                user_persona_name TEXT NOT NULL DEFAULT '',
+                user_persona TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -342,6 +345,8 @@ impl Database {
                 pinned INTEGER NOT NULL DEFAULT 0,
                 unread_count INTEGER NOT NULL DEFAULT 0,
                 last_message_preview TEXT NOT NULL DEFAULT '',
+                user_persona_name TEXT NOT NULL DEFAULT '',
+                user_persona TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
             )
             "#,
@@ -369,6 +374,8 @@ impl Database {
                 models_json TEXT NOT NULL DEFAULT '[]',
                 rpm_limit INTEGER NOT NULL,
                 tpm_limit INTEGER NOT NULL,
+                rpd_limit INTEGER NOT NULL DEFAULT 0,
+                model_rate_limits_json TEXT NOT NULL DEFAULT '{}',
                 safety_block_none INTEGER NOT NULL DEFAULT 1,
                 priority INTEGER NOT NULL DEFAULT 0,
                 enabled INTEGER NOT NULL DEFAULT 1
@@ -447,6 +454,41 @@ impl Database {
         )
         .execute(&self.pool)
         .await;
+        let _ = sqlx::query(
+            "ALTER TABLE characters ADD COLUMN user_persona_name TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE characters ADD COLUMN user_persona TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE sessions ADD COLUMN user_persona_name TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE sessions ADD COLUMN user_persona TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE characters ADD COLUMN low_tier_prompt TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE providers ADD COLUMN rpd_limit INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE providers ADD COLUMN model_rate_limits_json TEXT NOT NULL DEFAULT '{}'",
+        )
+        .execute(&self.pool)
+        .await;
 
         Ok(())
     }
@@ -454,9 +496,9 @@ impl Database {
     pub async fn list_characters(&self) -> CoreResult<Vec<CharacterCard>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, name, avatar, tagline, system_prompt, first_message,
+            SELECT id, name, avatar, tagline, system_prompt, low_tier_prompt, first_message,
                    appearance_tags_json, reference_images_json, world_info_ids_json,
-                   created_at, updated_at
+                   user_persona_name, user_persona, created_at, updated_at
             FROM characters
             ORDER BY updated_at DESC, name ASC
             "#,
@@ -478,10 +520,13 @@ impl Database {
                 avatar: row.try_get("avatar").map_err(map_sqlx)?,
                 tagline: row.try_get("tagline").map_err(map_sqlx)?,
                 system_prompt: row.try_get("system_prompt").map_err(map_sqlx)?,
+                low_tier_prompt: row.try_get("low_tier_prompt").unwrap_or_default(),
                 first_message: row.try_get("first_message").map_err(map_sqlx)?,
                 appearance_tags: serde_json::from_str(&appearance_json)?,
                 reference_images: serde_json::from_str(&ref_images_json)?,
                 world_info_ids: serde_json::from_str(&world_info_json)?,
+                user_persona_name: row.try_get("user_persona_name").unwrap_or_default(),
+                user_persona: row.try_get("user_persona").unwrap_or_default(),
                 created_at: row.try_get("created_at").map_err(map_sqlx)?,
                 updated_at: row.try_get("updated_at").map_err(map_sqlx)?,
             });
@@ -492,9 +537,9 @@ impl Database {
     pub async fn get_character(&self, id: &str) -> CoreResult<Option<CharacterCard>> {
         let row = sqlx::query(
             r#"
-            SELECT id, name, avatar, tagline, system_prompt, first_message,
+            SELECT id, name, avatar, tagline, system_prompt, low_tier_prompt, first_message,
                    appearance_tags_json, reference_images_json, world_info_ids_json,
-                   created_at, updated_at
+                   user_persona_name, user_persona, created_at, updated_at
             FROM characters
             WHERE id = ?1
             "#,
@@ -519,10 +564,13 @@ impl Database {
                     avatar: row.try_get("avatar").map_err(map_sqlx)?,
                     tagline: row.try_get("tagline").map_err(map_sqlx)?,
                     system_prompt: row.try_get("system_prompt").map_err(map_sqlx)?,
+                    low_tier_prompt: row.try_get("low_tier_prompt").unwrap_or_default(),
                     first_message: row.try_get("first_message").map_err(map_sqlx)?,
                     appearance_tags: serde_json::from_str(&appearance_json)?,
                     reference_images: serde_json::from_str(&ref_images_json)?,
                     world_info_ids: serde_json::from_str(&world_info_json)?,
+                    user_persona_name: row.try_get("user_persona_name").unwrap_or_default(),
+                    user_persona: row.try_get("user_persona").unwrap_or_default(),
                     created_at: row.try_get("created_at").map_err(map_sqlx)?,
                     updated_at: row.try_get("updated_at").map_err(map_sqlx)?,
                 }))
@@ -539,20 +587,23 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO characters (
-                id, name, avatar, tagline, system_prompt, first_message,
+                id, name, avatar, tagline, system_prompt, low_tier_prompt, first_message,
                 appearance_tags_json, reference_images_json, world_info_ids_json,
-                created_at, updated_at
+                user_persona_name, user_persona, created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 avatar = excluded.avatar,
                 tagline = excluded.tagline,
                 system_prompt = excluded.system_prompt,
+                low_tier_prompt = excluded.low_tier_prompt,
                 first_message = excluded.first_message,
                 appearance_tags_json = excluded.appearance_tags_json,
                 reference_images_json = excluded.reference_images_json,
                 world_info_ids_json = excluded.world_info_ids_json,
+                user_persona_name = excluded.user_persona_name,
+                user_persona = excluded.user_persona,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -561,10 +612,13 @@ impl Database {
         .bind(&card.avatar)
         .bind(&card.tagline)
         .bind(&card.system_prompt)
+        .bind(&card.low_tier_prompt)
         .bind(&card.first_message)
         .bind(&appearance_json)
         .bind(&ref_images_json)
         .bind(&world_info_json)
+        .bind(&card.user_persona_name)
+        .bind(&card.user_persona)
         .bind(card.created_at)
         .bind(card.updated_at)
         .execute(&self.pool)
@@ -577,7 +631,8 @@ impl Database {
     pub async fn list_sessions(&self) -> CoreResult<Vec<Session>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, character_id, title, pinned, unread_count, last_message_preview, updated_at
+            SELECT id, character_id, title, pinned, unread_count, last_message_preview,
+                   user_persona_name, user_persona, updated_at
             FROM sessions
             ORDER BY pinned DESC, updated_at DESC
             "#,
@@ -597,6 +652,8 @@ impl Database {
                 pinned: pinned != 0,
                 unread_count: unread.max(0) as u32,
                 last_message_preview: row.try_get("last_message_preview").map_err(map_sqlx)?,
+                user_persona_name: row.try_get("user_persona_name").unwrap_or_default(),
+                user_persona: row.try_get("user_persona").unwrap_or_default(),
                 updated_at: row.try_get("updated_at").map_err(map_sqlx)?,
             });
         }
@@ -606,7 +663,8 @@ impl Database {
     pub async fn get_session(&self, id: &str) -> CoreResult<Option<Session>> {
         let row = sqlx::query(
             r#"
-            SELECT id, character_id, title, pinned, unread_count, last_message_preview, updated_at
+            SELECT id, character_id, title, pinned, unread_count, last_message_preview,
+                   user_persona_name, user_persona, updated_at
             FROM sessions
             WHERE id = ?1
             "#,
@@ -627,6 +685,8 @@ impl Database {
                     pinned: pinned != 0,
                     unread_count: unread.max(0) as u32,
                     last_message_preview: row.try_get("last_message_preview").map_err(map_sqlx)?,
+                    user_persona_name: row.try_get("user_persona_name").unwrap_or_default(),
+                    user_persona: row.try_get("user_persona").unwrap_or_default(),
                     updated_at: row.try_get("updated_at").map_err(map_sqlx)?,
                 }))
             }
@@ -638,15 +698,18 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO sessions (
-                id, character_id, title, pinned, unread_count, last_message_preview, updated_at
+                id, character_id, title, pinned, unread_count, last_message_preview,
+                user_persona_name, user_persona, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(id) DO UPDATE SET
                 character_id = excluded.character_id,
                 title = excluded.title,
                 pinned = excluded.pinned,
                 unread_count = excluded.unread_count,
                 last_message_preview = excluded.last_message_preview,
+                user_persona_name = excluded.user_persona_name,
+                user_persona = excluded.user_persona,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -656,12 +719,47 @@ impl Database {
         .bind(if session.pinned { 1_i64 } else { 0_i64 })
         .bind(session.unread_count as i64)
         .bind(&session.last_message_preview)
+        .bind(&session.user_persona_name)
+        .bind(&session.user_persona)
         .bind(session.updated_at)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;
 
         Ok(session.clone())
+    }
+
+    pub async fn update_session_persona(
+        &self,
+        session_id: &str,
+        user_persona_name: &str,
+        user_persona: &str,
+        updated_at: i64,
+    ) -> CoreResult<Session> {
+        let res = sqlx::query(
+            r#"
+            UPDATE sessions
+            SET user_persona_name = ?1,
+                user_persona = ?2,
+                updated_at = ?3
+            WHERE id = ?4
+            "#,
+        )
+        .bind(user_persona_name)
+        .bind(user_persona)
+        .bind(updated_at)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("session {session_id}")));
+        }
+
+        self.get_session(session_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("session {session_id}")))
     }
 
     pub async fn update_session_preview(
@@ -980,7 +1078,7 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT id, name, kind, base_url, model, models_json, rpm_limit, tpm_limit,
-                   safety_block_none, priority, enabled
+                   rpd_limit, model_rate_limits_json, safety_block_none, priority, enabled
             FROM providers
             ORDER BY priority ASC, name ASC
             "#,
@@ -1002,6 +1100,12 @@ impl Database {
             }
             let rpm: i64 = row.try_get("rpm_limit").map_err(map_sqlx)?;
             let tpm: i64 = row.try_get("tpm_limit").map_err(map_sqlx)?;
+            let rpd: i64 = row.try_get("rpd_limit").unwrap_or(0);
+            let limits_json: String = row
+                .try_get("model_rate_limits_json")
+                .unwrap_or_else(|_| "{}".to_string());
+            let model_rate_limits: std::collections::BTreeMap<String, ModelRateLimitConfig> =
+                serde_json::from_str(&limits_json).unwrap_or_default();
             let safety: i64 = row.try_get("safety_block_none").map_err(map_sqlx)?;
             let priority: i64 = row.try_get("priority").map_err(map_sqlx)?;
             let enabled: i64 = row.try_get("enabled").map_err(map_sqlx)?;
@@ -1015,6 +1119,8 @@ impl Database {
                 models,
                 rpm_limit: rpm.max(0) as u32,
                 tpm_limit: tpm.max(0) as u32,
+                rpd_limit: rpd.max(0) as u32,
+                model_rate_limits,
                 safety_block_none: safety != 0,
                 priority: priority.max(0) as u32,
                 enabled: enabled != 0,
@@ -1026,6 +1132,7 @@ impl Database {
     pub async fn upsert_provider(&self, config: &ProviderConfig) -> CoreResult<ProviderConfig> {
         let normalized_models = normalize_models_list(&config.model, &config.models);
         let models_json = serde_json::to_string(&normalized_models)?;
+        let limits_json = serde_json::to_string(&config.model_rate_limits)?;
         let mut stored = config.clone();
         stored.models = normalized_models;
 
@@ -1033,9 +1140,9 @@ impl Database {
             r#"
             INSERT INTO providers (
                 id, name, kind, base_url, model, models_json, rpm_limit, tpm_limit,
-                safety_block_none, priority, enabled
+                rpd_limit, model_rate_limits_json, safety_block_none, priority, enabled
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 kind = excluded.kind,
@@ -1044,6 +1151,8 @@ impl Database {
                 models_json = excluded.models_json,
                 rpm_limit = excluded.rpm_limit,
                 tpm_limit = excluded.tpm_limit,
+                rpd_limit = excluded.rpd_limit,
+                model_rate_limits_json = excluded.model_rate_limits_json,
                 safety_block_none = excluded.safety_block_none,
                 priority = excluded.priority,
                 enabled = excluded.enabled
@@ -1057,6 +1166,8 @@ impl Database {
         .bind(&models_json)
         .bind(stored.rpm_limit as i64)
         .bind(stored.tpm_limit as i64)
+        .bind(stored.rpd_limit as i64)
+        .bind(&limits_json)
         .bind(if stored.safety_block_none { 1_i64 } else { 0_i64 })
         .bind(stored.priority as i64)
         .bind(if stored.enabled { 1_i64 } else { 0_i64 })
@@ -1410,10 +1521,13 @@ mod tests {
             avatar: "luna.png".into(),
             tagline: "Starlit Archivist".into(),
             system_prompt: "Stay in character.".into(),
+            low_tier_prompt: "Always end calmly.".into(),
             first_message: "Welcome to the observatory.".into(),
             appearance_tags: vec!["silver hair".into(), "blue eyes".into()],
             reference_images: vec!["data:image/png;base64,ref1".into()],
             world_info_ids: vec!["wi-1".into()],
+            user_persona_name: "Starlight Seeker".into(),
+            user_persona: "A quiet researcher visiting Luna's observatory.".into(),
             created_at: 1000,
             updated_at: 1000,
         };
@@ -1428,6 +1542,8 @@ mod tests {
             pinned: true,
             unread_count: 1,
             last_message_preview: "Welcome".into(),
+            user_persona_name: "Starlight Seeker".into(),
+            user_persona: "A quiet researcher visiting Luna's observatory.".into(),
             updated_at: 1001,
         };
         db.create_session(&session).await.unwrap();
@@ -1484,6 +1600,15 @@ mod tests {
         let assets = db.list_media_assets(Some("sess-1")).await.unwrap();
         assert_eq!(assets, vec![attachment]);
 
+        let mut model_rate_limits = std::collections::BTreeMap::new();
+        model_rate_limits.insert(
+            "gemini-2.5-flash".to_string(),
+            ModelRateLimitConfig {
+                rpm_limit: 15,
+                tpm_limit: 250_000,
+                rpd_limit: 1000,
+            },
+        );
         let provider = ProviderConfig {
             id: "prov-1".into(),
             name: "Gemini Primary".into(),
@@ -1493,6 +1618,8 @@ mod tests {
             models: vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()],
             rpm_limit: 60,
             tpm_limit: 120_000,
+            rpd_limit: 500,
+            model_rate_limits,
             safety_block_none: true,
             priority: 1,
             enabled: true,
@@ -1512,10 +1639,13 @@ mod tests {
             avatar: "".into(),
             tagline: "Shadow".into(),
             system_prompt: "You are Kuro.".into(),
+            low_tier_prompt: "".into(),
             first_message: "Hey.".into(),
             appearance_tags: vec![],
             reference_images: vec![],
             world_info_ids: vec![],
+            user_persona_name: "".into(),
+            user_persona: "".into(),
             created_at: 10,
             updated_at: 10,
         };
@@ -1528,6 +1658,8 @@ mod tests {
             pinned: false,
             unread_count: 0,
             last_message_preview: "Hey.".into(),
+            user_persona_name: "".into(),
+            user_persona: "".into(),
             updated_at: 20,
         };
         db.create_session(&sess).await.unwrap();
@@ -1620,6 +1752,8 @@ mod tests {
             models: vec![],
             rpm_limit: 60,
             tpm_limit: 60_000,
+            rpd_limit: 0,
+            model_rate_limits: Default::default(),
             safety_block_none: false,
             priority: 1,
             enabled: true,
@@ -1639,6 +1773,7 @@ mod tests {
             avatar: "data:image/png;base64,avatar".into(),
             tagline: "Tea Master".into(),
             system_prompt: "Stay calm.".into(),
+            low_tier_prompt: "".into(),
             first_message: "Tea?".into(),
             appearance_tags: vec!["silver hair".into()],
             reference_images: vec![
@@ -1646,6 +1781,8 @@ mod tests {
                 "data:image/png;base64,refB".into(),
             ],
             world_info_ids: vec![],
+            user_persona_name: "".into(),
+            user_persona: "".into(),
             created_at: 1,
             updated_at: 2,
         };

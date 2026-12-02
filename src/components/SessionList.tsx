@@ -1,4 +1,4 @@
-import { Pin, Plus, Search, Trash2 } from 'lucide-react';
+import { Compass, Cpu, Pin, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { CharacterCard, Session } from '../types/models';
 import { Avatar } from './Avatar';
@@ -7,9 +7,13 @@ interface SessionListProps {
   sessions: Session[];
   characters: CharacterCard[];
   activeSessionId: string | null;
+  hasProviders?: boolean;
+  hasCharacters?: boolean;
   onSelectSession: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => Promise<void>;
   onNewChatClick: () => void;
+  onOpenOnboarding?: () => void;
+  onOpenApiSettings?: () => void;
 }
 
 function formatSessionTime(ts: number): string {
@@ -30,9 +34,13 @@ export function SessionList({
   sessions,
   characters,
   activeSessionId,
+  hasProviders = true,
+  hasCharacters = true,
   onSelectSession,
   onDeleteSession,
   onNewChatClick,
+  onOpenOnboarding,
+  onOpenApiSettings,
 }: SessionListProps) {
   const [query, setQuery] = useState('');
 
@@ -96,7 +104,51 @@ export function SessionList({
 
       {/* Conversation Rows */}
       <div className="ml-scroll flex-1 overflow-y-auto px-2 pb-2">
-        {filtered.length === 0 ? (
+        {sessions.length === 0 ? (
+          <div className="mx-1 mt-3 rounded-2xl border border-dashed border-[#E5E7EB] bg-[#F7F8FA]/80 p-4 text-center dark:border-[#27323f] dark:bg-[#1f2933]/60">
+            <div className="bg-accent-soft text-accent mx-auto flex h-9 w-9 items-center justify-center rounded-xl">
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <p className="mt-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+              暂无会话记录
+            </p>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+              {hasCharacters
+                ? '前往角色库选择一位角色，即可开启新对话。'
+                : '先创建或导入第一位角色，并按需配置模型 API。'}
+            </p>
+            <div className="mt-3 flex flex-col gap-1.5">
+              <button
+                type="button"
+                onClick={onNewChatClick}
+                className="bg-accent inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium text-white"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{hasCharacters ? '选择角色开始对话' : '创建 / 导入角色'}</span>
+              </button>
+              {!hasProviders && onOpenApiSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenApiSettings}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-teal-500/40 dark:border-[#343840] dark:bg-[#161d24] dark:text-slate-200"
+                >
+                  <Cpu className="h-3.5 w-3.5" />
+                  <span>配置模型 API</span>
+                </button>
+              )}
+              {onOpenOnboarding && (
+                <button
+                  type="button"
+                  onClick={onOpenOnboarding}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-[11.5px] font-medium text-teal-600 hover:bg-teal-500/10 dark:text-teal-400"
+                >
+                  <Compass className="h-3.5 w-3.5" />
+                  <span>打开新手引导</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="px-4 py-12 text-center text-xs text-slate-400 dark:text-slate-500">
             没有匹配的对话
           </div>

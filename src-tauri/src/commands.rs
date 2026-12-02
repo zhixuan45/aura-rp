@@ -2,20 +2,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mellowlight_context_engine::{
-    build_character_agent_prompt, build_short_term_distill_prompt, distill_messages_fallback,
-    parse_character_agent_json_with_model, parse_distill_result, promote_and_prune_memories,
+    build_character_agent_prompt, build_low_tier_guide_prompt, build_model_tuning_prompt,
+    build_short_term_distill_prompt, build_user_persona_prompt, distill_messages_fallback,
+    parse_character_agent_json_with_model, parse_distill_result, parse_low_tier_guide_result,
+    parse_model_tuning_result, parse_user_persona_json, promote_and_prune_memories,
     ContextAssembler,
 };
 use mellowlight_core_types::{
-    CacheActivityMode, CharacterCard, CharacterDraftRequest, CharacterDraftResult, ChatMessage,
-    ChatRequest, ConsistencyPreviewResult, ConsistencyWorkflowConfig, CoreResult, MediaAttachment,
-    MediaKind, MediaProviderConfig, MediaStatus, MemoryBudgetStats, MemoryEntry, MemoryTier,
-    Message, MessageBranch, MessageRole, ModelFamily, PlatformInfo, ProviderConfig, ProviderKind,
-    ProviderTestResult, Session, TokenUsage, VaultStatus,
+    AutoTuneModelRequest, AutoTuneModelResult, CacheActivityMode, CharacterCard,
+    CharacterDraftRequest, CharacterDraftResult, ChatMessage, ChatRequest,
+    ConsistencyPreviewResult, ConsistencyWorkflowConfig, CoreResult, MediaAttachment, MediaKind,
+    MediaProviderConfig, MediaStatus, MemoryBudgetStats, MemoryEntry, MemoryTier, Message,
+    MessageBranch, MessageRole, ModelFamily, ModelTier, ModelTierRoutingConfig, PlatformInfo,
+    ProviderConfig, ProviderKind, ProviderTestResult, Session, TierModelRef, TokenUsage,
+    VaultStatus,
 };
 use mellowlight_gateway::{
     compile_request_for_provider, detect_model_family, normalize_response,
-    normalize_response_for_provider, FailoverRouter,
+    normalize_response_for_provider, resolve_model_tuning, FailoverRouter, RateLimiterRegistry,
 };
 use mellowlight_media_pipeline::MediaJob;
 use mellowlight_storage::{Database, SecretStore};
@@ -80,26 +84,22 @@ fn fast_distill_model_rank(prov: &ProviderConfig) -> (u8, u32) {
 async fn collect_fast_distill_configs(
     db: &Database,
     secrets: &Arc<dyn SecretStore>,
+    tier_cfg: Option<&ModelTierRoutingConfig>,
 ) -> Vec<(ProviderConfig, String)> {
     let Ok(providers) = db.list_providers().await else {
         return Vec::new();
     };
-    let mut candidates: Vec<(ProviderConfig, String)> = Vec::new();
-    for prov in providers.into_iter().filter(|p| p.enabled) {
-        let key = secrets
-            .get_secret(&provider_secret_key(&prov.id))
-            .await
-            .ok()
-            .flatten()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-
-        if let Some(api_key) = key {
-            candidates.push((prov, api_key));
-        } else if is_local_provider(&prov) {
-            candidates.push((prov, String::new()));
+    if let Some(cfg) = tier_cfg {
+        if cfg.enabled {
+            let (tiered, resolved_tier) =
+                resolve_tiered_gateway_configs(&providers, secrets, cfg, cfg.task_policy.short_term_memory)
+                    .await;
+            if resolved_tier.is_some() && !tiered.is_empty() {
+                return tiered;
+            }
         }
     }
+    let mut candidates = collect_active_gateway_configs_raw(&providers, secrets).await;
     candidates.sort_by_key(|(prov, _)| fast_distill_model_rank(prov));
     candidates
 }
@@ -110,6 +110,8 @@ async fn run_session_memory_consolidation(
     session_id: String,
     character: CharacterCard,
     force: bool,
+    tier_cfg: Option<ModelTierRoutingConfig>,
+    rate_limiters: RateLimiterRegistry,
 ) -> CoreResult<MemoryBudgetStats> {
     let messages = db.list_messages(&session_id).await?;
     let existing_memories = db.list_memories(&session_id, None).await?;
@@ -138,7 +140,7 @@ async fn run_session_memory_consolidation(
 
     let mut combined = existing_memories;
     if !uncompacted.is_empty() {
-        let fast_configs = collect_fast_distill_configs(&db, &secrets).await;
+        let fast_configs = collect_fast_distill_configs(&db, &secrets, tier_cfg.as_ref()).await;
         let now_ts = chrono::Utc::now().timestamp_millis();
 
         for chunk in uncompacted.chunks(MEMORY_DISTILL_CHUNK_SIZE) {
@@ -155,7 +157,8 @@ async fn run_session_memory_consolidation(
 
             let llm_distilled = if !fast_configs.is_empty() {
                 let req = build_short_term_distill_prompt(&session_id, &character.name, chunk);
-                let router = FailoverRouter::from_configs(fast_configs.clone());
+                let router =
+                    FailoverRouter::from_configs_with_registry(fast_configs.clone(), &rate_limiters);
                 match tokio::time::timeout(Duration::from_secs(20), router.complete_chat(&req))
                     .await
                 {
@@ -222,56 +225,129 @@ fn is_local_provider(prov: &ProviderConfig) -> bool {
         .unwrap_or(false)
 }
 
-async fn collect_active_gateway_configs(
-    state: &State<'_, AppState>,
+async fn resolve_provider_api_key(
+    secrets: &Arc<dyn SecretStore>,
+    prov: &ProviderConfig,
+) -> Option<String> {
+    let key = secrets
+        .get_secret(&provider_secret_key(&prov.id))
+        .await
+        .ok()
+        .flatten()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+
+    if key.is_some() {
+        key
+    } else if is_local_provider(prov) {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+async fn collect_active_gateway_configs_raw(
     providers: &[ProviderConfig],
+    secrets: &Arc<dyn SecretStore>,
 ) -> Vec<(ProviderConfig, String)> {
     let mut active_configs = Vec::new();
     for prov in providers.iter().filter(|p| p.enabled) {
-        let key = state
-            .secrets
-            .get_secret(&provider_secret_key(&prov.id))
-            .await
-            .ok()
-            .flatten()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-
-        if let Some(api_key) = key {
+        if let Some(api_key) = resolve_provider_api_key(secrets, prov).await {
             active_configs.push((prov.clone(), api_key));
-        } else if is_local_provider(prov) {
-            active_configs.push((prov.clone(), String::new()));
         }
     }
     active_configs
+}
+
+fn expand_tier_refs(
+    refs: &[TierModelRef],
+    available: &[(ProviderConfig, String)],
+    start_priority: u32,
+    seen: &mut std::collections::HashSet<(String, String)>,
+) -> Vec<(ProviderConfig, String)> {
+    let mut out = Vec::new();
+    for item in refs {
+        let pair = (item.provider_id.clone(), item.model_id.clone());
+        if !seen.insert(pair) {
+            continue;
+        }
+        let Some((prov, api_key)) = available.iter().find(|(p, _)| p.id == item.provider_id) else {
+            continue;
+        };
+        let models = prov.effective_models();
+        if !models.iter().any(|m| m == &item.model_id) {
+            continue;
+        }
+        let mut cloned = prov.clone();
+        cloned.model = item.model_id.clone();
+        cloned.priority = start_priority + out.len() as u32;
+        out.push((cloned, api_key.clone()));
+    }
+    out
+}
+
+async fn resolve_tiered_gateway_configs(
+    providers: &[ProviderConfig],
+    secrets: &Arc<dyn SecretStore>,
+    tier_cfg: &ModelTierRoutingConfig,
+    target_tier: ModelTier,
+) -> (Vec<(ProviderConfig, String)>, Option<ModelTier>) {
+    let available = collect_active_gateway_configs_raw(providers, secrets).await;
+    if available.is_empty() || !tier_cfg.enabled {
+        return (available, None);
+    }
+
+    let (primary_refs, fallback_refs, allow_fallback) = match target_tier {
+        ModelTier::High => (
+            &tier_cfg.high_tier,
+            &tier_cfg.low_tier,
+            tier_cfg.fallback_high_to_low,
+        ),
+        ModelTier::Low => (
+            &tier_cfg.low_tier,
+            &tier_cfg.high_tier,
+            tier_cfg.fallback_low_to_high,
+        ),
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut resolved = expand_tier_refs(primary_refs, &available, 0, &mut seen);
+    if resolved.is_empty() {
+        return (available, None);
+    }
+
+    if allow_fallback {
+        let next_prio = resolved.len() as u32;
+        let fallback = expand_tier_refs(fallback_refs, &available, next_prio, &mut seen);
+        resolved.extend(fallback);
+    }
+
+    (resolved, Some(target_tier))
+}
+
+fn find_winning_config<'a>(
+    active_configs: &'a [(ProviderConfig, String)],
+    model_used: Option<&str>,
+    fallback: &'a ProviderConfig,
+) -> &'a ProviderConfig {
+    model_used
+        .and_then(|m| {
+            active_configs
+                .iter()
+                .find(|(cfg, _)| cfg.model == m)
+                .map(|(cfg, _)| cfg)
+        })
+        .unwrap_or(fallback)
 }
 
 fn build_demo_reply(character: &CharacterCard, user_input: &str) -> (String, String) {
     let trimmed = user_input.trim();
     let snippet: String = trimmed.chars().take(24).collect();
 
-    let primary = match character.id.as_str() {
-        "char-lin" => format!(
-            "璃音轻轻点点头，指尖沿着温热的陶瓷杯壁摩挲了一下：\n\n「关于『{}』，其实我也在想这件事。先别着急，我们慢慢把这一幕理顺吧。」",
-            snippet
-        ),
-        "char-shen" => format!(
-            "沈清弦将宣纸镇尺放稳，眼底掠过一丝思索：\n\n「『{}』——若线索确实指向旧档案库，我们不妨趁夜色未深先去核对一遍。」",
-            snippet
-        ),
-        "char-aria" => format!(
-            "艾莉娅眼睛一亮，指尖的星芒在空气里划出一道弧线：\n\n「太好了！针对『{}』，星盘刚好给出了共鸣回应，我们随时可以出发！」",
-            snippet
-        ),
-        "char-zero" => format!(
-            "Zero 抬眼扫过桌面投影，将加密芯片收入袖口：\n\n「收到。关于『{}』的通道已经就位，三十秒后动身。」",
-            snippet
-        ),
-        _ => format!(
-            "{}微微颔首，认真注视着你的眼睛：\n\n「我已经记下你说的『{}』，接下来我们一起推进这一段剧情吧。」",
-            character.name, snippet
-        ),
-    };
+    let primary = format!(
+        "{}微微颔首，认真注视着你的眼睛：\n\n「我已经记下你说的『{}』，接下来我们一起推进这一段剧情吧。」",
+        character.name, snippet
+    );
 
     let alternate = format!(
         "{}换了个更轻松的语气，轻轻靠在椅背上回应你：\n\n「如果按另一条思路来走，『{}』也许会带出意想不到的伏笔呢。」",
@@ -330,8 +406,14 @@ pub async fn create_session(
         .ok_or_else(|| format!("Character not found: {character_id}"))?;
 
     let now = chrono::Utc::now().timestamp_millis();
-    let preview: String = character
-        .first_message
+    let first_message = if character.user_persona_name.trim().is_empty() {
+        character.first_message.clone()
+    } else {
+        character
+            .first_message
+            .replace("{{user}}", character.user_persona_name.trim())
+    };
+    let preview: String = first_message
         .replace('\n', " ")
         .chars()
         .take(48)
@@ -348,19 +430,21 @@ pub async fn create_session(
         } else {
             preview
         },
+        user_persona_name: character.user_persona_name.clone(),
+        user_persona: character.user_persona.clone(),
         updated_at: now,
     };
 
     let created = state.db.create_session(&session).await.map_err(map_err)?;
 
-    if !character.first_message.trim().is_empty() {
+    if !first_message.trim().is_empty() {
         let greeting = Message {
             id: format!("msg-{}", Uuid::new_v4()),
             session_id: created.id.clone(),
             role: MessageRole::Assistant,
             branches: vec![MessageBranch {
                 id: format!("br-{}", Uuid::new_v4()),
-                content: character.first_message,
+                content: first_message,
                 media_attachments: vec![],
                 model_used: Some("Mellowlight".into()),
                 token_usage: None,
@@ -373,6 +457,26 @@ pub async fn create_session(
     }
 
     Ok(created)
+}
+
+#[tauri::command]
+pub async fn update_session_persona(
+    state: State<'_, AppState>,
+    session_id: String,
+    user_persona_name: String,
+    user_persona: String,
+) -> Result<Session, String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    state
+        .db
+        .update_session_persona(
+            &session_id,
+            user_persona_name.trim(),
+            user_persona.trim(),
+            now,
+        )
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -389,6 +493,7 @@ pub async fn send_message(
     state: State<'_, AppState>,
     session_id: String,
     content: String,
+    tier_override: Option<ModelTier>,
 ) -> Result<Message, String> {
     let session = state
         .db
@@ -428,9 +533,10 @@ pub async fn send_message(
         now,
     );
     let memories = state.db.list_memories(&session_id, None).await.map_err(map_err)?;
-    let chat_req = ContextAssembler::default().assemble_with_memory(
+    let chat_req = ContextAssembler::default().assemble_with_memory_and_persona(
         &session_id,
         &character,
+        Some((&session.user_persona_name, &session.user_persona)),
         None,
         &memories,
         &[],
@@ -441,7 +547,17 @@ pub async fn send_message(
     );
 
     let providers = state.db.list_providers().await.map_err(map_err)?;
-    let active_configs = collect_active_gateway_configs(&state, &providers).await;
+    let tier_cfg = {
+        state
+            .model_tiers
+            .read()
+            .map_err(|_| "model_tiers lock poisoned".to_string())?
+            .clone()
+    };
+    let target_tier = tier_override.unwrap_or(tier_cfg.task_policy.daily_chat);
+    let (active_configs, resolved_tier) =
+        resolve_tiered_gateway_configs(&providers, &state.secrets, &tier_cfg, target_tier).await;
+    let effective_tier = tier_override.or(resolved_tier);
 
     let assistant_msg_id = format!("msg-{}", Uuid::new_v4());
     let mut branches = Vec::new();
@@ -455,8 +571,10 @@ pub async fn send_message(
 
     if !active_configs.is_empty() {
         let primary_cfg = active_configs[0].0.clone();
-        let router = FailoverRouter::from_configs(active_configs)
-            .with_consistency(consistency_cfg.clone(), Some(character.name.clone()));
+        let router =
+            FailoverRouter::from_configs_with_registry(active_configs.clone(), &state.rate_limiters)
+                .with_consistency(consistency_cfg.clone(), Some(character.name.clone()))
+                .with_tier_guidance(effective_tier, Some(character.low_tier_prompt.clone()));
         let mut stream = router.stream_chat(&chat_req).await.map_err(map_err)?;
         let mut full_content = String::new();
         let mut model_used: Option<String> = None;
@@ -487,10 +605,11 @@ pub async fn send_message(
             );
         }
 
+        let winning_cfg = find_winning_config(&active_configs, model_used.as_deref(), &primary_cfg);
         let (normalized_content, _) = normalize_response_for_provider(
             &full_content,
             Some(&character.name),
-            &primary_cfg,
+            winning_cfg,
             &consistency_cfg,
         );
 
@@ -535,7 +654,7 @@ pub async fn send_message(
         };
         let model_label = active_provider
             .map(|p| p.model.clone())
-            .unwrap_or_else(|| "Gemini 2.5 Pro (演示)".into());
+            .unwrap_or_else(|| "本地预览模式 (未配置 API)".into());
 
         // Emit incremental chunks so native streaming path behaves identically to gateway mode
         let chars: Vec<char> = primary.chars().collect();
@@ -644,6 +763,8 @@ pub async fn send_message(
         let bg_secrets = Arc::clone(&state.secrets);
         let bg_session_id = session_id;
         let bg_character = character;
+        let bg_tier_cfg = tier_cfg;
+        let bg_rate_limiters = state.rate_limiters.clone();
         tokio::spawn(async move {
             let _ = run_session_memory_consolidation(
                 bg_db,
@@ -651,6 +772,8 @@ pub async fn send_message(
                 bg_session_id,
                 bg_character,
                 false,
+                Some(bg_tier_cfg),
+                bg_rate_limiters,
             )
             .await;
         });
@@ -821,7 +944,20 @@ pub async fn generate_character_from_doc(
     }
 
     let providers = state.db.list_providers().await.map_err(map_err)?;
-    let active_configs = collect_active_gateway_configs(&state, &providers).await;
+    let tier_cfg = {
+        state
+            .model_tiers
+            .read()
+            .map_err(|_| "model_tiers lock poisoned".to_string())?
+            .clone()
+    };
+    let (active_configs, _) = resolve_tiered_gateway_configs(
+        &providers,
+        &state.secrets,
+        &tier_cfg,
+        tier_cfg.task_policy.character_design,
+    )
+    .await;
 
     if active_configs.is_empty() {
         return Err(
@@ -831,11 +967,10 @@ pub async fn generate_character_from_doc(
     }
 
     let fallback_model = active_configs
-        .iter()
-        .min_by_key(|(cfg, _)| cfg.priority)
+        .first()
         .map(|(cfg, _)| cfg.model.clone());
     let prompt_req = build_character_agent_prompt(&request);
-    let router = FailoverRouter::from_configs(active_configs);
+    let router = FailoverRouter::from_configs_with_registry(active_configs, &state.rate_limiters);
     let completion = router
         .complete_chat(&prompt_req)
         .await
@@ -844,6 +979,84 @@ pub async fn generate_character_from_doc(
     let model_used = completion.model_used.clone().or(fallback_model);
     parse_character_agent_json_with_model(&completion.content, &request, model_used)
         .map_err(|err| format!("模型返回的智能解析 JSON 格式异常：{err}"))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPersonaDraftRequest {
+    pub character_name: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub source_text: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPersonaDraftResult {
+    pub user_persona_name: String,
+    pub user_persona: String,
+    pub model_used: Option<String>,
+}
+
+#[tauri::command]
+pub async fn generate_user_persona(
+    state: State<'_, AppState>,
+    request: UserPersonaDraftRequest,
+) -> Result<UserPersonaDraftResult, String> {
+    if request.character_name.trim().is_empty() && request.system_prompt.trim().is_empty() {
+        return Err("请先填写角色名称或角色设定后再生成用户人设".to_string());
+    }
+
+    let providers = state.db.list_providers().await.map_err(map_err)?;
+    let tier_cfg = {
+        state
+            .model_tiers
+            .read()
+            .map_err(|_| "model_tiers lock poisoned".to_string())?
+            .clone()
+    };
+    let (active_configs, _) = resolve_tiered_gateway_configs(
+        &providers,
+        &state.secrets,
+        &tier_cfg,
+        tier_cfg.task_policy.character_design,
+    )
+    .await;
+
+    if active_configs.is_empty() {
+        return Err(
+            "未检测到可用的模型网关节点，请先在「设置 → API 设置」中启用供应商并配置 API Key"
+                .to_string(),
+        );
+    }
+
+    let fallback_model = active_configs
+        .first()
+        .map(|(cfg, _)| cfg.model.clone());
+    let prompt_req = build_user_persona_prompt(
+        &request.character_name,
+        &request.tagline,
+        &request.system_prompt,
+        request.source_text.as_deref(),
+    );
+    let router = FailoverRouter::from_configs_with_registry(active_configs, &state.rate_limiters);
+    let completion = router
+        .complete_chat(&prompt_req)
+        .await
+        .map_err(|err| format!("生成用户人设失败：{err}"))?;
+
+    let (user_persona_name, user_persona) =
+        parse_user_persona_json(&completion.content, &request.character_name)
+            .map_err(|err| format!("模型返回的用户人设 JSON 格式异常：{err}"))?;
+
+    Ok(UserPersonaDraftResult {
+        user_persona_name,
+        user_persona,
+        model_used: completion.model_used.or(fallback_model),
+    })
 }
 
 fn parse_host_port(raw_url: &str) -> Option<(String, u16)> {
@@ -1067,13 +1280,15 @@ pub async fn preview_consistency_workflow(
         .or_else(|| providers.into_iter().next())
         .unwrap_or_else(|| ProviderConfig {
             id: "prov-preview".into(),
-            name: "Gemini 2.5 Pro (默认)".into(),
+            name: "未配置节点 (预览)".into(),
             kind: ProviderKind::Gemini,
-            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
-            model: "gemini-2.5-pro".into(),
-            models: vec!["gemini-2.5-pro".into()],
+            base_url: String::new(),
+            model: "未配置模型".into(),
+            models: vec![],
             rpm_limit: 60,
             tpm_limit: 120_000,
+            rpd_limit: 0,
+            model_rate_limits: Default::default(),
             safety_block_none: true,
             priority: 1,
             enabled: true,
@@ -1098,10 +1313,13 @@ pub async fn preview_consistency_workflow(
             avatar: String::new(),
             tagline: "微光咖啡馆店长".into(),
             system_prompt: "你是璃音，微光咖啡馆的温柔店长，语气自然细腻。".into(),
+            low_tier_prompt: String::new(),
             first_message: String::new(),
             appearance_tags: vec![],
             world_info_ids: vec![],
             reference_images: vec![],
+            user_persona_name: String::new(),
+            user_persona: String::new(),
             created_at: 0,
             updated_at: 0,
         });
@@ -1227,6 +1445,7 @@ pub async fn regenerate_message(
     state: State<'_, AppState>,
     session_id: String,
     message_id: String,
+    tier_override: Option<ModelTier>,
 ) -> Result<Message, String> {
     let session = state
         .db
@@ -1254,9 +1473,10 @@ pub async fn regenerate_message(
     let cache_mode = compute_cache_activity_mode(history.iter(), now);
     let memories = state.db.list_memories(&session_id, None).await.map_err(map_err)?;
 
-    let chat_req = ContextAssembler::default().assemble_with_memory(
+    let chat_req = ContextAssembler::default().assemble_with_memory_and_persona(
         &session_id,
         &character,
+        Some((&session.user_persona_name, &session.user_persona)),
         None,
         &memories,
         &[],
@@ -1267,7 +1487,17 @@ pub async fn regenerate_message(
     );
 
     let providers = state.db.list_providers().await.map_err(map_err)?;
-    let active_configs = collect_active_gateway_configs(&state, &providers).await;
+    let tier_cfg = {
+        state
+            .model_tiers
+            .read()
+            .map_err(|_| "model_tiers lock poisoned".to_string())?
+            .clone()
+    };
+    let target_tier = tier_override.unwrap_or(tier_cfg.task_policy.daily_chat);
+    let (active_configs, resolved_tier) =
+        resolve_tiered_gateway_configs(&providers, &state.secrets, &tier_cfg, target_tier).await;
+    let effective_tier = tier_override.or(resolved_tier);
 
     let consistency_cfg = {
         state
@@ -1279,8 +1509,10 @@ pub async fn regenerate_message(
 
     let new_branch = if !active_configs.is_empty() {
         let primary_cfg = active_configs[0].0.clone();
-        let router = FailoverRouter::from_configs(active_configs)
-            .with_consistency(consistency_cfg.clone(), Some(character.name.clone()));
+        let router =
+            FailoverRouter::from_configs_with_registry(active_configs.clone(), &state.rate_limiters)
+                .with_consistency(consistency_cfg.clone(), Some(character.name.clone()))
+                .with_tier_guidance(effective_tier, Some(character.low_tier_prompt.clone()));
         let mut stream = router.stream_chat(&chat_req).await.map_err(map_err)?;
         let mut full_content = String::new();
         let mut model_used: Option<String> = None;
@@ -1311,10 +1543,11 @@ pub async fn regenerate_message(
             );
         }
 
+        let winning_cfg = find_winning_config(&active_configs, model_used.as_deref(), &primary_cfg);
         let (normalized_content, _) = normalize_response_for_provider(
             &full_content,
             Some(&character.name),
-            &primary_cfg,
+            winning_cfg,
             &consistency_cfg,
         );
 
@@ -1353,7 +1586,7 @@ pub async fn regenerate_message(
         };
         let model_label = active_provider
             .map(|p| p.model.clone())
-            .unwrap_or_else(|| "Gemini 2.5 Pro (重生成)".into());
+            .unwrap_or_else(|| "本地预览模式 (重生成)".into());
 
         let usage = TokenUsage::new(340, normalized.chars().count() as u32);
 
@@ -1620,12 +1853,20 @@ pub async fn consolidate_session_memories(
         .map_err(map_err)?
         .ok_or_else(|| format!("Character not found: {}", session.character_id))?;
 
+    let tier_cfg = state
+        .model_tiers
+        .read()
+        .ok()
+        .map(|g| g.clone());
+
     run_session_memory_consolidation(
         state.db.clone(),
         Arc::clone(&state.secrets),
         session_id,
         character,
         true,
+        tier_cfg,
+        state.rate_limiters.clone(),
     )
     .await
     .map_err(map_err)
@@ -1637,4 +1878,160 @@ pub async fn delete_memory_entry(
     memory_id: String,
 ) -> Result<(), String> {
     state.db.delete_memory(&memory_id).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn get_model_tier_config(
+    state: State<'_, AppState>,
+) -> Result<ModelTierRoutingConfig, String> {
+    state
+        .model_tiers
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "model_tiers lock poisoned".to_string())
+}
+
+#[tauri::command]
+pub async fn update_model_tier_config(
+    state: State<'_, AppState>,
+    config: ModelTierRoutingConfig,
+) -> Result<ModelTierRoutingConfig, String> {
+    if let Some(path) = &state.model_tiers_path {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(map_err)?;
+        }
+        let json = serde_json::to_string_pretty(&config).map_err(map_err)?;
+        std::fs::write(path, json).map_err(map_err)?;
+    }
+
+    let mut guard = state
+        .model_tiers
+        .write()
+        .map_err(|_| "model_tiers lock poisoned".to_string())?;
+    *guard = config.clone();
+    Ok(config)
+}
+
+#[tauri::command]
+pub async fn auto_tune_low_tier_model(
+    state: State<'_, AppState>,
+    request: AutoTuneModelRequest,
+) -> Result<AutoTuneModelResult, String> {
+    let model_id = request.model_id.trim();
+    if model_id.is_empty() {
+        return Err("请指定需要微调的目标模型 ID".to_string());
+    }
+
+    let providers = state.db.list_providers().await.map_err(map_err)?;
+    let mut target_prov = providers
+        .iter()
+        .find(|p| p.id == request.provider_id)
+        .cloned()
+        .ok_or_else(|| format!("未找到供应商配置：{}", request.provider_id))?;
+    target_prov.model = model_id.to_string();
+
+    let consistency_cfg = {
+        state
+            .consistency
+            .read()
+            .map_err(|_| "consistency lock poisoned".to_string())?
+            .clone()
+    };
+    let current_tuning = resolve_model_tuning(&target_prov, &consistency_cfg);
+
+    let tier_cfg = {
+        state
+            .model_tiers
+            .read()
+            .map_err(|_| "model_tiers lock poisoned".to_string())?
+            .clone()
+    };
+    let (active_configs, _) = resolve_tiered_gateway_configs(
+        &providers,
+        &state.secrets,
+        &tier_cfg,
+        tier_cfg.task_policy.prompt_tuning,
+    )
+    .await;
+
+    if active_configs.is_empty() {
+        return Err("未检测到可用的高档模型网关节点，请先在「设置 → API 设置」中启用供应商并配置 API Key".to_string());
+    }
+
+    let fallback_model = active_configs.first().map(|(cfg, _)| cfg.model.clone());
+    let prompt_req = build_model_tuning_prompt(
+        &target_prov,
+        model_id,
+        &current_tuning,
+        &consistency_cfg,
+        &request.feedback,
+        &request.sample_exchanges,
+    );
+
+    let router = FailoverRouter::from_configs_with_registry(active_configs, &state.rate_limiters);
+    let completion = router
+        .complete_chat(&prompt_req)
+        .await
+        .map_err(|err| format!("高档模型智能微调请求失败：{err}"))?;
+
+    let (profile, rationale) = parse_model_tuning_result(&completion.content, &current_tuning)
+        .map_err(|err| format!("高档模型微调响应解析失败：{err}"))?;
+
+    Ok(AutoTuneModelResult {
+        profile,
+        rationale,
+        high_tier_model_used: completion.model_used.or(fallback_model),
+    })
+}
+
+#[tauri::command]
+pub async fn compile_character_low_tier_guide(
+    state: State<'_, AppState>,
+    character_id: String,
+    feedback: Option<String>,
+) -> Result<CharacterCard, String> {
+    let mut character = state
+        .db
+        .get_character(&character_id)
+        .await
+        .map_err(map_err)?
+        .ok_or_else(|| format!("未找到角色：{character_id}"))?;
+
+    let providers = state.db.list_providers().await.map_err(map_err)?;
+    let tier_cfg = {
+        state
+            .model_tiers
+            .read()
+            .map_err(|_| "model_tiers lock poisoned".to_string())?
+            .clone()
+    };
+    let (active_configs, _) = resolve_tiered_gateway_configs(
+        &providers,
+        &state.secrets,
+        &tier_cfg,
+        tier_cfg.task_policy.character_design,
+    )
+    .await;
+
+    if active_configs.is_empty() {
+        return Err("未检测到可用的高档模型网关节点，请先在「设置 → API 设置」中启用供应商并配置 API Key".to_string());
+    }
+
+    let prompt_req = build_low_tier_guide_prompt(&character, feedback.as_deref());
+    let router = FailoverRouter::from_configs_with_registry(active_configs, &state.rate_limiters);
+    let completion = router
+        .complete_chat(&prompt_req)
+        .await
+        .map_err(|err| format!("高档模型编译低档强化指令失败：{err}"))?;
+
+    let guide = parse_low_tier_guide_result(&completion.content)
+        .map_err(|err| format!("解析低档强化指令失败：{err}"))?;
+
+    character.low_tier_prompt = guide;
+    character.updated_at = chrono::Utc::now().timestamp_millis();
+    state
+        .db
+        .upsert_character(&character)
+        .await
+        .map_err(map_err)
 }

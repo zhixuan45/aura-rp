@@ -96,6 +96,27 @@ impl ContextAssembler {
         history: &[Message],
         cache_mode: CacheActivityMode,
     ) -> (String, Option<String>, Vec<ChatMessage>) {
+        self.assemble_parts_with_persona(
+            card,
+            None,
+            long_term_summary,
+            memories,
+            world_info,
+            history,
+            cache_mode,
+        )
+    }
+
+    pub fn assemble_parts_with_persona(
+        &self,
+        card: &CharacterCard,
+        user_persona_override: Option<(&str, &str)>,
+        long_term_summary: Option<&str>,
+        memories: &[MemoryEntry],
+        world_info: &[WorldInfoEntry],
+        history: &[Message],
+        cache_mode: CacheActivityMode,
+    ) -> (String, Option<String>, Vec<ChatMessage>) {
         let all_non_empty: Vec<ChatMessage> = history
             .iter()
             .filter_map(|msg| {
@@ -125,11 +146,37 @@ impl ContextAssembler {
             scan_corpus.push('\n');
         }
 
-        // Static prefix ONLY: persona + appearance tags + pinned_core long-term memories
+        // Static prefix ONLY: persona + user persona + appearance tags + pinned_core long-term memories
         // + optional explicit summary + immutable short-term snapshots.
+        let (override_name, override_persona) = user_persona_override.unwrap_or(("", ""));
+        let effective_user_name = if !override_name.trim().is_empty() {
+            override_name.trim()
+        } else {
+            card.user_persona_name.trim()
+        };
+        let effective_user_persona = if !override_persona.trim().is_empty() {
+            override_persona.trim()
+        } else {
+            card.user_persona.trim()
+        };
+
         let mut system_parts = Vec::new();
         if !card.system_prompt.trim().is_empty() {
-            system_parts.push(card.system_prompt.trim().to_string());
+            let mut prompt = card.system_prompt.trim().to_string();
+            if !effective_user_name.is_empty() {
+                prompt = prompt.replace("{{user}}", effective_user_name);
+            }
+            system_parts.push(prompt);
+        }
+        if !effective_user_name.is_empty() || !effective_user_persona.is_empty() {
+            let mut user_lines = Vec::new();
+            if !effective_user_name.is_empty() {
+                user_lines.push(format!("Name: {effective_user_name}"));
+            }
+            if !effective_user_persona.is_empty() {
+                user_lines.push(effective_user_persona.to_string());
+            }
+            system_parts.push(format!("[User Persona]\n{}", user_lines.join("\n")));
         }
         if !card.appearance_tags.is_empty() {
             system_parts.push(format!(
@@ -274,8 +321,36 @@ impl ContextAssembler {
         max_tokens: Option<u32>,
         cache_mode: CacheActivityMode,
     ) -> ChatRequest {
-        let (system_prompt, dynamic_context, messages) = self.assemble_parts(
+        self.assemble_with_memory_and_persona(
+            session_id,
             card,
+            None,
+            long_term_summary,
+            memories,
+            world_info,
+            history,
+            temperature,
+            max_tokens,
+            cache_mode,
+        )
+    }
+
+    pub fn assemble_with_memory_and_persona(
+        &self,
+        session_id: impl Into<String>,
+        card: &CharacterCard,
+        user_persona_override: Option<(&str, &str)>,
+        long_term_summary: Option<&str>,
+        memories: &[MemoryEntry],
+        world_info: &[WorldInfoEntry],
+        history: &[Message],
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+        cache_mode: CacheActivityMode,
+    ) -> ChatRequest {
+        let (system_prompt, dynamic_context, messages) = self.assemble_parts_with_persona(
+            card,
+            user_persona_override,
             long_term_summary,
             memories,
             world_info,
@@ -350,10 +425,13 @@ mod tests {
             avatar: "".into(),
             tagline: "".into(),
             system_prompt: "You are Luna.".into(),
+            low_tier_prompt: "".into(),
             first_message: "Hi".into(),
             appearance_tags: vec!["silver hair".into()],
             reference_images: vec![],
             world_info_ids: vec![],
+            user_persona_name: "".into(),
+            user_persona: "".into(),
             created_at: 0,
             updated_at: 0,
         }

@@ -3,17 +3,11 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   createAvatarSvg,
   DEFAULT_CONSISTENCY_CONFIG,
-  DEMO_ILLUSTRATION_BAMBOO_COURTYARD,
-  DEMO_ILLUSTRATION_CYBER_BAR,
-  DEMO_ILLUSTRATION_RAIN_CAFE,
-  DEMO_ILLUSTRATION_STARLIGHT_OBSERVATORY,
-  INITIAL_CHARACTERS,
-  INITIAL_MEDIA_PROVIDERS,
-  INITIAL_MESSAGES,
-  INITIAL_PROVIDERS,
-  INITIAL_SESSIONS,
+  DEFAULT_MODEL_TIER_CONFIG,
 } from '../data/demoData';
 import type {
+  AutoTuneModelRequest,
+  AutoTuneModelResult,
   CharacterCard,
   CharacterDraftRequest,
   CharacterDraftResult,
@@ -27,6 +21,8 @@ import type {
   MemoryTier,
   Message,
   ModelFamily,
+  ModelTier,
+  ModelTierRoutingConfig,
   PlatformInfo,
   ProviderConfig,
   ProviderTestResult,
@@ -45,71 +41,56 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
 }
 
-// In-memory demo store used seamlessly when previewed outside Tauri
-const demoCharacters: CharacterCard[] = INITIAL_CHARACTERS.map((c) => ({ ...c }));
-const demoSessions: Session[] = INITIAL_SESSIONS.map((s) => ({ ...s }));
-const demoMessages: Record<string, Message[]> = Object.fromEntries(
-  Object.entries(INITIAL_MESSAGES).map(([sid, list]) => [
-    sid,
-    list.map((m) => ({
-      ...m,
-      branches: m.branches.map((b) => ({
-        ...b,
-        mediaAttachments: b.mediaAttachments.map((a) => ({ ...a })),
-      })),
-    })),
-  ]),
-);
-const demoProviders: ProviderConfig[] = INITIAL_PROVIDERS.map((p) => ({ ...p }));
-const demoApiKeys: Record<string, string> = {
-  'prov-gemini': 'demo-configured',
-};
-const demoMediaProviders: MediaProviderConfig[] = INITIAL_MEDIA_PROVIDERS.map((m) => ({
-  ...m,
-}));
-const demoMediaApiKeys: Record<string, string> = {
-  'media-flux': 'demo-configured',
-  'media-kling': 'demo-configured',
-};
+// In-memory store used when previewed outside Tauri (starts clean without seeded data)
+const demoCharacters: CharacterCard[] = [];
+const demoSessions: Session[] = [];
+const demoMessages: Record<string, Message[]> = {};
+const demoProviders: ProviderConfig[] = [];
+const demoApiKeys: Record<string, string> = {};
+const demoMediaProviders: MediaProviderConfig[] = [];
+const demoMediaApiKeys: Record<string, string> = {};
 
 function generateDemoReply(character: CharacterCard | undefined, userInput: string): string {
   const name = character?.name ?? '助手';
   const trimmed = userInput.trim();
-
-  if (character?.id === 'char-lin') {
-    if (trimmed.includes('咖啡') || trimmed.includes('拿铁') || trimmed.includes('喝')) {
-      return `璃音把刚刚拉好花的焦糖玛奇朵轻轻放在垫子上，指尖沿着杯壁试了试温度：\n\n「今天特地多加了一点肉桂粉，刚好能驱散外面的潮气。你刚才说的『${trimmed.slice(0, 18)}』，我其实一直记在心里呢。」`;
-    }
-    return `窗外的雨滴顺着暖黄的玻璃滑落，璃音微微倾身听你说完，眉眼弯成温柔的弧度：\n\n「听起来真有意思呀……如果你不介意的话，今晚可以把『${trimmed.slice(0, 22)}』的故事接着讲给我听吗？」`;
-  }
-
-  if (character?.id === 'char-shen') {
-    return `沈清弦指尖微顿，茶烟在两人之间缓缓散开，他将旧卷轻轻合拢：\n\n「${trimmed.slice(0, 20)}——此事若真与十年前那场风雪有关，恐怕听雪轩地库里还藏着另一半线索。随我来。」`;
-  }
-
-  if (character?.id === 'char-aria') {
-    return `艾莉娅眼睛一亮，手腕上的星纹随着她的动作亮起微光：\n\n「我就知道你会这么选！关于『${trimmed.slice(0, 20)}』，星盘刚刚给出了新的共鸣坐标，抓紧我的斗篷，我们准备出发！」`;
-  }
-
-  if (character?.id === 'char-zero') {
-    return `Zero 抬眼扫过全息终端上的加密信号，随手将冰块放进玻璃杯：\n\n「收到，关于『${trimmed.slice(0, 18)}』的情报已经归档。三十秒后后门通道解锁，别把酒洒在吧台上。」`;
-  }
-
   return `${name}微微颔首，眼神专注地回应你：\n\n「我明白了。关于你提到的『${trimmed.slice(0, 24)}』，我已经做好准备，我们随时可以继续推进这一幕剧情。」`;
 }
 
-function pickDemoIllustration(characterId?: string): string {
-  switch (characterId) {
-    case 'char-shen':
-      return DEMO_ILLUSTRATION_BAMBOO_COURTYARD;
-    case 'char-aria':
-      return DEMO_ILLUSTRATION_STARLIGHT_OBSERVATORY;
-    case 'char-zero':
-      return DEMO_ILLUSTRATION_CYBER_BAR;
-    default:
-      return DEMO_ILLUSTRATION_RAIN_CAFE;
-  }
+function escapeSvgText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
+
+function createPreviewIllustrationSvg(characterName: string, prompt: string): string {
+  const safeName = escapeSvgText(characterName || '角色');
+  const safePrompt = escapeSvgText((prompt || '剧情场景插画').slice(0, 32));
+  return `data:image/svg+xml;utf8,${encodeURIComponent(`
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#134e4a"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="42%" r="45%">
+      <stop offset="0%" stop-color="#99f6e4" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#0d9488" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="800" height="480" fill="url(#bg)"/>
+  <circle cx="400" cy="200" r="190" fill="url(#glow)"/>
+  <path d="M0 365 Q210 315 415 360 T800 345 L800 480 L0 480 Z" fill="#042f2e" opacity="0.65"/>
+  <circle cx="585" cy="120" r="46" fill="#ccfbf1" opacity="0.82"/>
+  <rect x="64" y="330" width="672" height="100" rx="16" fill="#0f172a" fill-opacity="0.72" stroke="#5eead4" stroke-opacity="0.35"/>
+  <text x="92" y="372" fill="#ccfbf1" font-family="sans-serif" font-size="20" font-weight="600">柔光 · ${safeName} 剧情场景插画</text>
+  <text x="92" y="404" fill="#99f6e4" font-family="sans-serif" font-size="14">${safePrompt}</text>
+</svg>
+`)}`;
+}
+
+
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {
   if (isTauriRuntime()) {
@@ -174,18 +155,26 @@ export async function createSession(characterId: string): Promise<Session> {
   }
   const character = demoCharacters.find((c) => c.id === characterId);
   const now = Date.now();
+  const userPersonaName = character?.userPersonaName ?? '';
+  const userPersona = character?.userPersona ?? '';
+  const firstMessage =
+    character?.firstMessage && userPersonaName.trim()
+      ? character.firstMessage.replace(/\{\{user\}\}/g, userPersonaName.trim())
+      : character?.firstMessage ?? '';
   const session: Session = {
     id: `sess-${now}`,
     characterId,
     title: character ? `${character.name}` : '新对话',
     pinned: false,
     unreadCount: 0,
-    lastMessagePreview: character?.firstMessage.slice(0, 48) ?? '新会话已创建',
+    lastMessagePreview: firstMessage.slice(0, 48) || '新会话已创建',
+    userPersonaName,
+    userPersona,
     updatedAt: now,
   };
   demoSessions.unshift(session);
 
-  if (character?.firstMessage) {
+  if (firstMessage) {
     demoMessages[session.id] = [
       {
         id: `msg-${now}-first`,
@@ -196,9 +185,9 @@ export async function createSession(characterId: string): Promise<Session> {
         branches: [
           {
             id: `br-${now}-first`,
-            content: character.firstMessage,
+            content: firstMessage,
             mediaAttachments: [],
-            modelUsed: demoProviders.find((p) => p.enabled)?.model ?? 'Gemini 2.5 Pro',
+            modelUsed: demoProviders.find((p) => p.enabled)?.model ?? '本地预览',
             tokenUsage: { promptTokens: 180, completionTokens: 64 },
             createdAt: now,
           },
@@ -210,6 +199,28 @@ export async function createSession(characterId: string): Promise<Session> {
   }
 
   return session;
+}
+
+export async function updateSessionPersona(
+  sessionId: string,
+  userPersonaName: string,
+  userPersona: string,
+): Promise<Session> {
+  if (isTauriRuntime()) {
+    return invoke<Session>('update_session_persona', {
+      sessionId,
+      userPersonaName,
+      userPersona,
+    });
+  }
+  const target = demoSessions.find((s) => s.id === sessionId);
+  if (!target) {
+    throw new Error(`Session not found: ${sessionId}`);
+  }
+  target.userPersonaName = userPersonaName.trim();
+  target.userPersona = userPersona.trim();
+  target.updatedAt = Date.now();
+  return { ...target };
 }
 
 export async function listMessages(sessionId: string): Promise<Message[]> {
@@ -226,9 +237,17 @@ export async function listMessages(sessionId: string): Promise<Message[]> {
   }));
 }
 
-export async function sendMessage(sessionId: string, content: string): Promise<Message> {
+export async function sendMessage(
+  sessionId: string,
+  content: string,
+  tierOverride?: ModelTier,
+): Promise<Message> {
   if (isTauriRuntime()) {
-    return invoke<Message>('send_message', { sessionId, content });
+    return invoke<Message>('send_message', {
+      sessionId,
+      content,
+      tierOverride: tierOverride ?? null,
+    });
   }
 
   const now = Date.now();
@@ -276,7 +295,7 @@ export async function sendMessage(sessionId: string, content: string): Promise<M
         id: `br-${replyNow}-a1`,
         content: replyText,
         mediaAttachments: [],
-        modelUsed: activeProvider?.name.split(' ')[0] ?? 'Gemini 2.5 Pro',
+        modelUsed: activeProvider?.name.split(' ')[0] ?? '本地预览',
         tokenUsage: { promptTokens: 420, completionTokens: 112 },
         createdAt: replyNow,
       },
@@ -284,7 +303,7 @@ export async function sendMessage(sessionId: string, content: string): Promise<M
         id: `br-${replyNow}-a2`,
         content: altReplyText,
         mediaAttachments: [],
-        modelUsed: activeProvider?.name.split(' ')[0] ?? 'Gemini 2.5 Pro',
+        modelUsed: activeProvider?.name.split(' ')[0] ?? '本地预览',
         tokenUsage: { promptTokens: 420, completionTokens: 86 },
         createdAt: replyNow + 1,
       },
@@ -350,9 +369,14 @@ export async function editMessage(
 export async function regenerateMessage(
   sessionId: string,
   messageId: string,
+  tierOverride?: ModelTier,
 ): Promise<Message> {
   if (isTauriRuntime()) {
-    return invoke<Message>('regenerate_message', { sessionId, messageId });
+    return invoke<Message>('regenerate_message', {
+      sessionId,
+      messageId,
+      tierOverride: tierOverride ?? null,
+    });
   }
 
   await new Promise((resolve) => setTimeout(resolve, 420));
@@ -391,7 +415,7 @@ export async function regenerateMessage(
     id: `br-${now}-regen-${variantNum}`,
     content: newContent,
     mediaAttachments: [],
-    modelUsed: activeProvider?.name.split(' ')[0] ?? 'Gemini 2.5 Pro',
+    modelUsed: activeProvider?.name.split(' ')[0] ?? '本地预览',
     tokenUsage: { promptTokens: 440, completionTokens: 98 },
     createdAt: now,
   };
@@ -484,11 +508,21 @@ export function effectiveModels(prov: {
 export async function listProviders(): Promise<ProviderConfig[]> {
   if (isTauriRuntime()) {
     const list = await invoke<ProviderConfig[]>('list_providers');
-    return list.map((p) => ({ ...p, models: effectiveModels(p) }));
+    return list.map((p) => ({
+      ...p,
+      models: effectiveModels(p),
+      rpdLimit: p.rpdLimit ?? 0,
+      modelRateLimits: p.modelRateLimits ?? {},
+    }));
   }
   return [...demoProviders]
     .sort((a, b) => a.priority - b.priority)
-    .map((p) => ({ ...p, models: effectiveModels(p) }));
+    .map((p) => ({
+      ...p,
+      models: effectiveModels(p),
+      rpdLimit: p.rpdLimit ?? 0,
+      modelRateLimits: { ...(p.modelRateLimits ?? {}) },
+    }));
 }
 
 export async function upsertProvider(
@@ -498,13 +532,20 @@ export async function upsertProvider(
   const normalized: ProviderConfig = {
     ...config,
     models: effectiveModels(config),
+    rpdLimit: Math.max(0, Math.floor(config.rpdLimit ?? 0)),
+    modelRateLimits: config.modelRateLimits ?? {},
   };
   if (isTauriRuntime()) {
     const saved = await invoke<ProviderConfig>('upsert_provider', {
       config: normalized,
       apiKey: apiKey ?? null,
     });
-    return { ...saved, models: effectiveModels(saved) };
+    return {
+      ...saved,
+      models: effectiveModels(saved),
+      rpdLimit: saved.rpdLimit ?? 0,
+      modelRateLimits: saved.modelRateLimits ?? {},
+    };
   }
   const idx = demoProviders.findIndex((p) => p.id === normalized.id);
   if (idx >= 0) {
@@ -554,7 +595,8 @@ export async function triggerSceneIllustration(
         : [];
 
   const useRef = Boolean(activeMediaProvider?.useReferenceImage) && candidateRefs.length > 0;
-  const baseUrl = pickDemoIllustration(sess?.characterId);
+  const recentText = msg?.branches[msg.activeBranch]?.content ?? '';
+  const baseUrl = createPreviewIllustrationSvg(character?.name ?? '角色', recentText);
 
   let urlOrHash = baseUrl;
   let promptLabel = '自动提取当前剧情动作与氛围关键词生成的场景插画';
@@ -729,11 +771,14 @@ function buildCharacterAgentMessages(request: CharacterDraftRequest): {
   "name": "角色名称",
   "tagline": "一句话角色定位或头衔（不超过28字）",
   "systemPrompt": "完整、生动、可直接用于角色扮演的系统提示词，包含性格、说话语气、行为准则与背景",
+  "lowTierPrompt": "专门面向低档/轻量日常聊天模型提炼的精简执行铁律：包含3~5条核心性格与语气约束、2~3组标准对话示范以及防OOC/防抢用户台词禁区（180~350字；若选项禁用则返回空字符串）",
   "firstMessage": "富有代入感的角色开场白，包含动作描写与对话",
   "appearanceTags": ["英文或中英生图视觉标签1", "标签2"],
   "worldInfo": [
     { "title": "词条标题", "keywords": ["触发词1", "触发词2"], "content": "世界观补充设定" }
-  ]
+  ],
+  "userPersonaName": "用户在故事中扮演的身份或称呼（如文档已提及主角/用户身份请直接提炼，未提及则构思契合该角色设定的称呼）",
+  "userPersona": "与该角色配套的用户人设描述（包含用户的身份背景、性格定位、与当前角色的关系及互动方式，100~220字）"
 }`;
 
   const parts: string[] = [];
@@ -743,8 +788,10 @@ function buildCharacterAgentMessages(request: CharacterDraftRequest): {
   if (request.styleHint?.trim()) {
     parts.push(`风格倾向：${request.styleHint.trim()}`);
   }
+  const genUserPersona = request.generateUserPersona ?? true;
+  const genLowTier = request.generateLowTierPrompt ?? true;
   parts.push(
-    `选项：提炼外观生图词=${request.generateAppearanceTags ? '是（返回 3~8 个标签）' : '否（appearanceTags 返回空数组 []）'}，拆解世界书词条=${request.generateWorldInfo ? '是（按设定拆解关键世界观/地点/道具词条）' : '否（worldInfo 返回空数组 []）'}`,
+    `选项：提炼外观生图词=${request.generateAppearanceTags ? '是（返回 3~8 个标签）' : '否（appearanceTags 返回空数组 []）'}，拆解世界书词条=${request.generateWorldInfo ? '是（按设定拆解关键世界观/地点/道具词条）' : '否（worldInfo 返回空数组 []）'}，生成对应用户人设=${genUserPersona ? '是（必须提炼或构思对应的 userPersonaName 与 userPersona）' : '否（userPersonaName 与 userPersona 返回空字符串）'}，编译低档模型强化指令=${genLowTier ? '是（提炼 lowTierPrompt，180~350字）' : '否（lowTierPrompt 返回空字符串）'}`,
   );
   if (request.currentDraft) {
     parts.push(
@@ -884,6 +931,27 @@ function parseCharacterDraftResponse(
         .filter((item): item is WorldInfoDraft => item !== null)
     : [];
 
+  const genUserPersona = request.generateUserPersona ?? true;
+  const rawUserPersonaName =
+    typeof parsed.userPersonaName === 'string'
+      ? parsed.userPersonaName.trim()
+      : typeof parsed.user_persona_name === 'string'
+        ? parsed.user_persona_name.trim()
+        : '';
+  const rawUserPersona =
+    typeof parsed.userPersona === 'string'
+      ? parsed.userPersona.trim()
+      : typeof parsed.user_persona === 'string'
+        ? parsed.user_persona.trim()
+        : '';
+
+  const rawLowTierPrompt =
+    typeof parsed.lowTierPrompt === 'string'
+      ? parsed.lowTierPrompt.trim()
+      : typeof parsed.low_tier_prompt === 'string'
+        ? parsed.low_tier_prompt.trim()
+        : '';
+
   const now = Date.now();
   const card: CharacterCard = {
     id: `char-${now}`,
@@ -892,12 +960,18 @@ function parseCharacterDraftResponse(
     tagline: rawTagline || `${name} · 智能体精炼角色`,
     systemPrompt:
       rawSystemPrompt || `你是${name}，请保持角色性格与语气，自然地与用户展开互动。`,
+    lowTierPrompt: (request.generateLowTierPrompt ?? true) ? rawLowTierPrompt : '',
     firstMessage:
       rawFirstMessage ||
       `*${name}轻轻抬起视线，唇角扬起一丝温和的弧度。*\n「终于等到你了，今天想从哪一段故事开始？」`,
     appearanceTags,
     worldInfoIds: worldInfo.map((_, i) => `wi-draft-${now}-${i}`),
     referenceImages: [],
+    userPersonaName: genUserPersona ? rawUserPersonaName || '同行者' : '',
+    userPersona: genUserPersona
+      ? rawUserPersona ||
+        `与${name}处于同一世界观下的重要同行者，性格自然克制，擅长倾听与推进剧情互动。`
+      : '',
     createdAt: now,
     updatedAt: now,
   };
@@ -1082,6 +1156,104 @@ export async function generateCharacterFromDoc(
   }
 
   throw new Error(`模型网关生成智能解析失败：${lastError ?? '所有节点均不可用'}`);
+}
+
+export async function generateUserPersona(request: {
+  characterName: string;
+  tagline?: string;
+  systemPrompt?: string;
+  sourceText?: string;
+}): Promise<import('../types/models').UserPersonaDraftResult> {
+  if (!request.characterName.trim() && !(request.systemPrompt ?? '').trim()) {
+    throw new Error('请先填写角色名称或角色设定后再生成用户人设');
+  }
+
+  if (isTauriRuntime()) {
+    return invoke<import('../types/models').UserPersonaDraftResult>(
+      'generate_user_persona',
+      {
+        request: {
+          characterName: request.characterName,
+          tagline: request.tagline ?? '',
+          systemPrompt: request.systemPrompt ?? '',
+          sourceText: request.sourceText ?? null,
+        },
+      },
+    );
+  }
+
+  const candidates = [...demoProviders]
+    .filter((p) => p.enabled)
+    .sort((a, b) => a.priority - b.priority)
+    .map((p) => {
+      const storedKey = (demoApiKeys[p.id] ?? '').trim();
+      const realKey = storedKey && storedKey !== 'demo-configured' ? storedKey : '';
+      return { provider: p, apiKey: realKey };
+    })
+    .filter(
+      ({ provider, apiKey }) =>
+        Boolean(apiKey) || isLocalProviderBaseUrl(provider.baseUrl),
+    );
+
+  if (candidates.length === 0) {
+    const charName = request.characterName.trim() || '该角色';
+    return {
+      userPersonaName: '同行者',
+      userPersona: `与${charName}相识并肩而行的搭档，性格沉稳细心，能够自然融入${charName}所处的世界观并推动日常与剧情互动。`,
+      modelUsed: '本地默认模板',
+    };
+  }
+
+  const sysPrompt = `你是一名专业的 AI 角色扮演世界观与主角人设设计师。
+请根据给定的角色设定（以及可选的设定文档），为与该角色互动的用户（User）构思一个最契合、有代入感的「用户人设」。
+你必须严格只输出一个合法的 JSON 对象（不要输出 <think> 或多余解释文字），格式如下：
+{
+  "userPersonaName": "用户在故事中扮演的称呼或身份名（2~12字）",
+  "userPersona": "用户的详细人设描述：包含身份背景、性格特点、与当前角色的关系以及互动基调（100~220字）"
+}`;
+  const userParts = [`目标角色名称：${request.characterName.trim()}`];
+  if (request.tagline?.trim()) userParts.push(`角色定位：${request.tagline.trim()}`);
+  if (request.systemPrompt?.trim()) {
+    userParts.push(`角色系统提示词：\n${request.systemPrompt.trim()}`);
+  }
+  if (request.sourceText?.trim()) {
+    userParts.push(`补充参考文档：\n${request.sourceText.trim()}`);
+  }
+
+  let lastError: string | null = null;
+  for (const { provider, apiKey } of candidates) {
+    try {
+      const completion = await requestProviderGatewayCompletion(
+        provider,
+        apiKey,
+        sysPrompt,
+        userParts.join('\n\n'),
+      );
+      const cleaned = extractBalancedJsonObject(stripThinkBlocks(completion.content));
+      if (!cleaned) throw new Error('未在模型响应中找到有效的 JSON 对象');
+      const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+      const userPersonaName =
+        typeof parsed.userPersonaName === 'string' && parsed.userPersonaName.trim()
+          ? parsed.userPersonaName.trim()
+          : typeof parsed.user_persona_name === 'string' && parsed.user_persona_name.trim()
+            ? parsed.user_persona_name.trim()
+            : '同行者';
+      const userPersona =
+        typeof parsed.userPersona === 'string' && parsed.userPersona.trim()
+          ? parsed.userPersona.trim()
+          : typeof parsed.user_persona === 'string' && parsed.user_persona.trim()
+            ? parsed.user_persona.trim()
+            : `与${request.characterName.trim()}处于同一世界观下的重要同行者。`;
+      return {
+        userPersonaName,
+        userPersona,
+        modelUsed: completion.modelUsed,
+      };
+    } catch (err) {
+      lastError = `${provider.name}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  throw new Error(`生成用户人设失败：${lastError ?? '所有节点均不可用'}`);
 }
 
 export async function testProviderConnection(
@@ -1336,7 +1508,7 @@ export async function previewConsistencyWorkflow(options?: {
       .sort((a, b) => a.priority - b.priority)[0] ??
     demoProviders[0];
 
-  const effectiveModelId = options?.modelId?.trim() || baseProvider?.model || 'gemini-2.5-pro';
+  const effectiveModelId = options?.modelId?.trim() || baseProvider?.model || '未配置模型';
   const activeProvider: ProviderConfig | undefined = baseProvider
     ? { ...baseProvider, model: effectiveModelId }
     : undefined;
@@ -1364,7 +1536,7 @@ export async function previewConsistencyWorkflow(options?: {
 
   const character =
     demoCharacters.find((c) => c.id === options?.characterId) ?? demoCharacters[0];
-  const charName = character?.name ?? '星野璃音';
+  const charName = character?.name ?? '示例角色';
 
   const lengthHint =
     demoConsistencyConfig.targetLength === 'short'
@@ -1435,7 +1607,7 @@ export async function previewConsistencyWorkflow(options?: {
 
   return {
     family,
-    providerName: `${activeProvider?.name ?? 'Gemini 2.5 Pro'} · ${effectiveModelId}`,
+    providerName: `${activeProvider?.name ?? '本地预览'} · ${effectiveModelId}`,
     calibratedTemperature,
     injectedAnchor: injectAnchor,
     compiledSystemExcerpt,
@@ -1451,30 +1623,143 @@ export async function previewConsistencyWorkflow(options?: {
   };
 }
 
+const DEMO_MODEL_TIER_STORAGE_KEY = 'aura_rp_model_tiers_v1';
+
+function cloneModelTierConfig(cfg: ModelTierRoutingConfig): ModelTierRoutingConfig {
+  return {
+    enabled: cfg.enabled,
+    highTier: (cfg.highTier ?? []).map((item) => ({ ...item })),
+    lowTier: (cfg.lowTier ?? []).map((item) => ({ ...item })),
+    fallbackLowToHigh: cfg.fallbackLowToHigh ?? true,
+    fallbackHighToLow: cfg.fallbackHighToLow ?? true,
+    taskPolicy: {
+      ...DEFAULT_MODEL_TIER_CONFIG.taskPolicy,
+      ...(cfg.taskPolicy ?? {}),
+    },
+  };
+}
+
+let demoModelTierConfig: ModelTierRoutingConfig = (() => {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const raw = window.localStorage.getItem(DEMO_MODEL_TIER_STORAGE_KEY);
+      if (raw) {
+        return cloneModelTierConfig(JSON.parse(raw) as ModelTierRoutingConfig);
+      }
+    } catch {
+      // ignore malformed local cache
+    }
+  }
+  return cloneModelTierConfig(DEFAULT_MODEL_TIER_CONFIG);
+})();
+
+export async function getModelTierConfig(): Promise<ModelTierRoutingConfig> {
+  if (isTauriRuntime()) {
+    const cfg = await invoke<ModelTierRoutingConfig>('get_model_tier_config');
+    return cloneModelTierConfig(cfg);
+  }
+  return cloneModelTierConfig(demoModelTierConfig);
+}
+
+export async function updateModelTierConfig(
+  config: ModelTierRoutingConfig,
+): Promise<ModelTierRoutingConfig> {
+  const payload = cloneModelTierConfig(config);
+  if (isTauriRuntime()) {
+    const saved = await invoke<ModelTierRoutingConfig>('update_model_tier_config', {
+      config: payload,
+    });
+    return cloneModelTierConfig(saved);
+  }
+  demoModelTierConfig = payload;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(DEMO_MODEL_TIER_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return cloneModelTierConfig(demoModelTierConfig);
+}
+
+export async function autoTuneLowTierModel(
+  request: AutoTuneModelRequest,
+): Promise<AutoTuneModelResult> {
+  if (isTauriRuntime()) {
+    return invoke<AutoTuneModelResult>('auto_tune_low_tier_model', { request });
+  }
+
+  const feedback = request.feedback.trim() || '提升日常扮演自然度与防 OOC 稳定性';
+  const modelKey = `${request.providerId}::${request.modelId}`;
+  const existing = (demoConsistencyConfig.modelOverrides ?? []).find(
+    (o) => o.modelKey === modelKey || o.modelKey === request.modelId,
+  );
+  const needsConcise = /啰嗦|太长|短/.test(feedback);
+  const needsStrict = /ooc|跳戏|替我|抢话|客服/i.test(feedback);
+  const profile = {
+    modelKey,
+    templateId: 'high_tier_tuned',
+    customPrompt: [
+      `针对问题「${feedback.slice(0, 48)}」的定向修正：`,
+      needsConcise
+        ? '1. 保持口语短句节奏，每轮控制在 2~4 句内。'
+        : '1. 保持动作神态与对话自然交织，避免书面总结腔。',
+      needsStrict
+        ? '2. 严格锁定角色第一人称视角，严禁替用户行动或代写台词。'
+        : '2. 紧扣角色设定与当前语境直接回应。',
+    ].join('\n'),
+    temperatureOffset: needsStrict ? -0.1 : existing?.temperatureOffset ?? -0.05,
+    injectPostHistoryAnchor: true,
+    stripThinkTags: existing?.stripThinkTags ?? true,
+    preferXmlSections: existing?.preferXmlSections ?? false,
+    maxTokensScale: needsConcise ? 0.8 : existing?.maxTokensScale ?? 1.0,
+  };
+  return {
+    profile,
+    rationale: '已根据反馈问题生成定向约束并开启 Depth-1 后置人设锚点（演示预览）。',
+    highTierModelUsed: demoModelTierConfig.highTier[0]?.modelId ?? 'High-Tier Demo',
+  };
+}
+
+export async function compileCharacterLowTierGuide(
+  characterId: string,
+  feedback?: string | null,
+): Promise<CharacterCard> {
+  if (isTauriRuntime()) {
+    return invoke<CharacterCard>('compile_character_low_tier_guide', {
+      characterId,
+      feedback: feedback ?? null,
+    });
+  }
+
+  const idx = demoCharacters.findIndex((c) => c.id === characterId);
+  if (idx < 0) {
+    throw new Error(`未找到角色：${characterId}`);
+  }
+  const target = demoCharacters[idx];
+  const guideLines = [
+    `【${target.name} · 低档执行铁律】`,
+    `1. 性格与语气：紧扣「${target.tagline || target.name}」口吻，保持自然口语与动作穿插。`,
+    '2. 边界禁区：严禁跳出角色说教，严禁代替用户做决定或描写用户台词。',
+    '3. 格式规范：使用「」包裹对白，避免输出 <think> 或说话人前缀。',
+  ];
+  if (feedback?.trim()) {
+    guideLines.push(`4. 专项修正：${feedback.trim()}`);
+  }
+  const updated: CharacterCard = {
+    ...target,
+    lowTierPrompt: guideLines.join('\n'),
+    updatedAt: Date.now(),
+  };
+  demoCharacters[idx] = updated;
+  return { ...updated };
+}
+
 const SHORT_TERM_MEMORY_MAX_BYTES = 64 * 1024 * 1024;
 const LONG_TERM_MEMORY_MAX_BYTES = 16 * 1024 * 1024;
 const demoTextEncoder = new TextEncoder();
 
-const demoMemories: Record<string, MemoryEntry[]> = {
-  'sess-lin': [
-    {
-      id: 'mem-demo-lin-core',
-      sessionId: 'sess-lin',
-      characterId: 'char-lin',
-      tier: 'longTerm',
-      title: '微光咖啡馆雨夜初遇',
-      keywords: ['微光咖啡馆', '肉桂拿铁', '雨夜', '店长'],
-      content: '在雨夜街角的微光咖啡馆里，璃音为你温好了肉桂拿铁，习惯把温度刚刚好的饮品推到桌对侧。',
-      importance: 90,
-      pinnedCore: true,
-      sourceStartTs: Date.now() - 360_000,
-      sourceEndTs: Date.now() - 300_000,
-      tokenEstimate: 48,
-      createdAt: Date.now() - 300_000,
-      updatedAt: Date.now() - 300_000,
-    },
-  ],
-};
+const demoMemories: Record<string, MemoryEntry[]> = {};
 
 function estimateMemoryBytes(entry: MemoryEntry): number {
   const payload = `${entry.title}\n${entry.keywords.join(',')}\n${entry.content}`;

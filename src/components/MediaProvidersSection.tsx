@@ -307,7 +307,29 @@ export function MediaProvidersSection({
 
       {/* Multimodal Provider Cards */}
       <div className="space-y-3">
-        {sorted.map((prov, index) => {
+        {sorted.length === 0 && !adding ? (
+          <div className="rounded-2xl border border-dashed border-[#E5E7EB] bg-white p-6 text-center dark:border-[#2b2e34] dark:bg-[#222429]">
+            <ImageIcon className="mx-auto h-7 w-7 text-slate-400" />
+            <p className="mt-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+              尚未配置多模态供应商（可选）
+            </p>
+            <p className="mt-1 text-[11.5px] text-slate-500 dark:text-slate-400">
+              如需生成剧情插画、动态 PV 或语音播报，可在此接入云端或本地 ComfyUI 节点。
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                applyPreset(newKind);
+                setAdding(true);
+              }}
+              className="bg-accent mt-4 inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium text-white"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>添加多模态供应商</span>
+            </button>
+          </div>
+        ) : (
+          sorted.map((prov, index) => {
           const testRes = testResults[prov.id];
           const isTesting = testingId === prov.id;
           const isEditingKey = editingKeyId === prov.id;
@@ -574,7 +596,8 @@ export function MediaProvidersSection({
               )}
             </div>
           );
-        })}
+        })
+        )}
       </div>
     </div>
   );

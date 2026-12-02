@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -59,11 +61,17 @@ pub struct CharacterCard {
     pub avatar: String,
     pub tagline: String,
     pub system_prompt: String,
+    #[serde(default)]
+    pub low_tier_prompt: String,
     pub first_message: String,
     pub appearance_tags: Vec<String>,
     #[serde(default)]
     pub reference_images: Vec<String>,
     pub world_info_ids: Vec<String>,
+    #[serde(default)]
+    pub user_persona_name: String,
+    #[serde(default)]
+    pub user_persona: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -77,6 +85,10 @@ pub struct Session {
     pub pinned: bool,
     pub unread_count: u32,
     pub last_message_preview: String,
+    #[serde(default)]
+    pub user_persona_name: String,
+    #[serde(default)]
+    pub user_persona: String,
     pub updated_at: i64,
 }
 
@@ -181,6 +193,17 @@ fn collect_effective_models(primary: &str, models: &[String]) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRateLimitConfig {
+    #[serde(default)]
+    pub rpm_limit: u32,
+    #[serde(default)]
+    pub tpm_limit: u32,
+    #[serde(default)]
+    pub rpd_limit: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
@@ -193,6 +216,10 @@ pub struct ProviderConfig {
     pub models: Vec<String>,
     pub rpm_limit: u32,
     pub tpm_limit: u32,
+    #[serde(default)]
+    pub rpd_limit: u32,
+    #[serde(default)]
+    pub model_rate_limits: BTreeMap<String, ModelRateLimitConfig>,
     pub safety_block_none: bool,
     pub priority: u32,
     pub enabled: bool,
@@ -201,6 +228,18 @@ pub struct ProviderConfig {
 impl ProviderConfig {
     pub fn effective_models(&self) -> Vec<String> {
         collect_effective_models(&self.model, &self.models)
+    }
+
+    pub fn effective_rate_limit(&self, model_id: &str) -> ModelRateLimitConfig {
+        if let Some(limit) = self.model_rate_limits.get(model_id) {
+            *limit
+        } else {
+            ModelRateLimitConfig {
+                rpm_limit: self.rpm_limit,
+                tpm_limit: self.tpm_limit,
+                rpd_limit: self.rpd_limit,
+            }
+        }
     }
 }
 
@@ -313,6 +352,10 @@ impl PlatformInfo {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CharacterDraftSnapshot {
@@ -323,11 +366,17 @@ pub struct CharacterDraftSnapshot {
     #[serde(default)]
     pub system_prompt: String,
     #[serde(default)]
+    pub low_tier_prompt: String,
+    #[serde(default)]
     pub first_message: String,
     #[serde(default)]
     pub appearance_tags: Vec<String>,
     #[serde(default)]
     pub world_info: Vec<WorldInfoDraft>,
+    #[serde(default)]
+    pub user_persona_name: String,
+    #[serde(default)]
+    pub user_persona: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,6 +387,10 @@ pub struct CharacterDraftRequest {
     pub style_hint: Option<String>,
     pub generate_world_info: bool,
     pub generate_appearance_tags: bool,
+    #[serde(default = "default_true")]
+    pub generate_user_persona: bool,
+    #[serde(default = "default_true")]
+    pub generate_low_tier_prompt: bool,
     pub refine_instruction: Option<String>,
     #[serde(default)]
     pub current_draft: Option<CharacterDraftSnapshot>,
@@ -547,6 +600,88 @@ pub struct ConsistencyPreviewResult {
     pub report: ConsistencyReport,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelTier {
+    High,
+    Low,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TierModelRef {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTierPolicy {
+    pub daily_chat: ModelTier,
+    pub character_design: ModelTier,
+    pub prompt_tuning: ModelTier,
+    pub short_term_memory: ModelTier,
+    pub long_term_memory: ModelTier,
+}
+
+impl Default for TaskTierPolicy {
+    fn default() -> Self {
+        Self {
+            daily_chat: ModelTier::Low,
+            character_design: ModelTier::High,
+            prompt_tuning: ModelTier::High,
+            short_term_memory: ModelTier::Low,
+            long_term_memory: ModelTier::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTierRoutingConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub high_tier: Vec<TierModelRef>,
+    #[serde(default)]
+    pub low_tier: Vec<TierModelRef>,
+    pub fallback_low_to_high: bool,
+    pub fallback_high_to_low: bool,
+    #[serde(default)]
+    pub task_policy: TaskTierPolicy,
+}
+
+impl Default for ModelTierRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            high_tier: Vec::new(),
+            low_tier: Vec::new(),
+            fallback_low_to_high: true,
+            fallback_high_to_low: true,
+            task_policy: TaskTierPolicy::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTuneModelRequest {
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub feedback: String,
+    #[serde(default)]
+    pub sample_exchanges: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTuneModelResult {
+    pub profile: ModelTuningProfile,
+    pub rationale: String,
+    pub high_tier_model_used: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum MediaProviderKind {
@@ -614,15 +749,19 @@ mod tests {
             avatar: "".into(),
             tagline: "Night Watcher".into(),
             system_prompt: "You are Luna.".into(),
+            low_tier_prompt: "Stay concise and in-character.".into(),
             first_message: "Hello.".into(),
             appearance_tags: vec!["silver hair".into()],
             reference_images: vec!["data:image/png;base64,abc".into()],
             world_info_ids: vec!["w1".into()],
+            user_persona_name: "Traveler".into(),
+            user_persona: "A wandering starlight archivist.".into(),
             created_at: 100,
             updated_at: 200,
         };
         let json = serde_json::to_string(&card).unwrap();
         assert!(json.contains("\"systemPrompt\""));
+        assert!(json.contains("\"lowTierPrompt\""));
         assert!(json.contains("\"firstMessage\""));
         assert!(json.contains("\"appearanceTags\""));
         assert!(json.contains("\"referenceImages\""));
@@ -663,6 +802,8 @@ mod tests {
             style_hint: Some("日系治愈".into()),
             generate_world_info: true,
             generate_appearance_tags: true,
+            generate_user_persona: true,
+            generate_low_tier_prompt: true,
             refine_instruction: Some("更慵懒".into()),
             current_draft: None,
         };
@@ -672,6 +813,7 @@ mod tests {
         assert!(req_json.contains("\"styleHint\""));
         assert!(req_json.contains("\"generateWorldInfo\""));
         assert!(req_json.contains("\"generateAppearanceTags\""));
+        assert!(req_json.contains("\"generateLowTierPrompt\""));
         assert!(req_json.contains("\"refineInstruction\""));
 
         let test_res = ProviderTestResult {
@@ -765,5 +907,102 @@ mod tests {
 
         let lt_json = serde_json::to_string(&MemoryTier::LongTerm).unwrap();
         assert_eq!(lt_json, "\"longTerm\"");
+    }
+
+    #[test]
+    fn model_tier_routing_and_backwards_compat() {
+        let cfg = ModelTierRoutingConfig {
+            enabled: true,
+            high_tier: vec![TierModelRef {
+                provider_id: "prov-1".into(),
+                model_id: "claude-sonnet".into(),
+            }],
+            low_tier: vec![TierModelRef {
+                provider_id: "prov-2".into(),
+                model_id: "gemini-flash".into(),
+            }],
+            fallback_low_to_high: true,
+            fallback_high_to_low: false,
+            task_policy: TaskTierPolicy::default(),
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"highTier\""));
+        assert!(json.contains("\"lowTier\""));
+        assert!(json.contains("\"fallbackLowToHigh\":true"));
+        assert!(json.contains("\"fallbackHighToLow\":false"));
+        assert!(json.contains("\"dailyChat\":\"low\""));
+        assert!(json.contains("\"characterDesign\":\"high\""));
+        assert!(json.contains("\"promptTuning\":\"high\""));
+        let roundtrip: ModelTierRoutingConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, cfg);
+
+        // Legacy CharacterCard without lowTierPrompt & CharacterDraftRequest without generateLowTierPrompt
+        let legacy_card_json = r#"{
+            "id":"c1","name":"N","avatar":"","tagline":"T","systemPrompt":"S",
+            "firstMessage":"F","appearanceTags":[],"worldInfoIds":[],
+            "createdAt":1,"updatedAt":2
+        }"#;
+        let legacy_card: CharacterCard = serde_json::from_str(legacy_card_json).unwrap();
+        assert_eq!(legacy_card.low_tier_prompt, "");
+
+        let legacy_req_json = r#"{
+            "sourceText":"hello","fileName":null,"styleHint":null,
+            "generateWorldInfo":true,"generateAppearanceTags":true,"refineInstruction":null
+        }"#;
+        let legacy_req: CharacterDraftRequest = serde_json::from_str(legacy_req_json).unwrap();
+        assert!(legacy_req.generate_low_tier_prompt);
+
+        let tune_req = AutoTuneModelRequest {
+            provider_id: "p1".into(),
+            model_id: "m1".into(),
+            feedback: "too verbose".into(),
+            sample_exchanges: vec!["user: hi".into()],
+        };
+        let tune_json = serde_json::to_string(&tune_req).unwrap();
+        assert!(tune_json.contains("\"providerId\":\"p1\""));
+        assert!(tune_json.contains("\"sampleExchanges\""));
+    }
+
+    #[test]
+    fn provider_rate_limits_and_backwards_compat() {
+        let legacy_json = r#"{
+            "id":"p1","name":"Gemini","kind":"gemini",
+            "baseUrl":"https://generativelanguage.googleapis.com/v1beta",
+            "model":"gemini-2.5-flash","models":["gemini-2.5-flash","gemini-2.5-pro"],
+            "rpmLimit":15,"tpmLimit":250000,"safetyBlockNone":true,"priority":1,"enabled":true
+        }"#;
+        let mut cfg: ProviderConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.rpd_limit, 0);
+        assert!(cfg.model_rate_limits.is_empty());
+        assert_eq!(
+            cfg.effective_rate_limit("gemini-2.5-flash"),
+            ModelRateLimitConfig {
+                rpm_limit: 15,
+                tpm_limit: 250_000,
+                rpd_limit: 0,
+            }
+        );
+
+        cfg.model_rate_limits.insert(
+            "gemini-2.5-pro".into(),
+            ModelRateLimitConfig {
+                rpm_limit: 5,
+                tpm_limit: 250_000,
+                rpd_limit: 20,
+            },
+        );
+        assert_eq!(
+            cfg.effective_rate_limit("gemini-2.5-pro"),
+            ModelRateLimitConfig {
+                rpm_limit: 5,
+                tpm_limit: 250_000,
+                rpd_limit: 20,
+            }
+        );
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"rpdLimit\":0"));
+        assert!(json.contains("\"modelRateLimits\""));
+        let roundtrip: ProviderConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, cfg);
     }
 }

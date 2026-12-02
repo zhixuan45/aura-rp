@@ -10,6 +10,7 @@ import {
   Sparkles,
   Tag,
   Upload,
+  User,
   Wand2,
   X,
 } from 'lucide-react';
@@ -17,6 +18,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createAvatarSvg, SAMPLE_LORE_DOCUMENT } from '../data/demoData';
 import {
   generateCharacterFromDoc,
+  generateUserPersona,
   parseSillyTavernCardFile,
   readImageFileAsDataUrl,
 } from '../services/tauriBridge';
@@ -58,8 +60,11 @@ export function CharacterCreatorModal({
   const [styleHint, setStyleHint] = useState<string | null>(null);
   const [genWorldInfo, setGenWorldInfo] = useState(true);
   const [genAppearanceTags, setGenAppearanceTags] = useState(true);
+  const [genUserPersona, setGenUserPersona] = useState(true);
+  const [genLowTierPrompt, setGenLowTierPrompt] = useState(true);
   const [refineInstruction, setRefineInstruction] = useState('');
   const [generating, setGenerating] = useState(false);
+  const [generatingUserPersona, setGeneratingUserPersona] = useState(false);
   const [draftResult, setDraftResult] = useState<CharacterDraftResult | null>(null);
   const [draftWorldInfo, setDraftWorldInfo] = useState<WorldInfoDraft[]>([]);
 
@@ -67,10 +72,13 @@ export function CharacterCreatorModal({
   const [name, setName] = useState('');
   const [tagline, setTagline] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
+  const [lowTierPrompt, setLowTierPrompt] = useState('');
   const [firstMessage, setFirstMessage] = useState('');
   const [avatar, setAvatar] = useState('');
   const [referenceImages, setReferenceImages] = useState<string[]>([]);
   const [tagsText, setTagsText] = useState('');
+  const [userPersonaName, setUserPersonaName] = useState('');
+  const [userPersona, setUserPersona] = useState('');
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -88,10 +96,13 @@ export function CharacterCreatorModal({
       setName(editingCharacter.name);
       setTagline(editingCharacter.tagline);
       setSystemPrompt(editingCharacter.systemPrompt);
+      setLowTierPrompt(editingCharacter.lowTierPrompt ?? '');
       setFirstMessage(editingCharacter.firstMessage);
       setAvatar(editingCharacter.avatar);
       setReferenceImages(editingCharacter.referenceImages ?? []);
       setTagsText(editingCharacter.appearanceTags.join(', '));
+      setUserPersonaName(editingCharacter.userPersonaName ?? '');
+      setUserPersona(editingCharacter.userPersona ?? '');
       setDraftResult(null);
       setDraftWorldInfo([]);
     } else {
@@ -108,12 +119,15 @@ export function CharacterCreatorModal({
     setName(res.card.name);
     setTagline(res.card.tagline);
     setSystemPrompt(res.card.systemPrompt);
+    setLowTierPrompt(res.card.lowTierPrompt ?? '');
     setFirstMessage(res.card.firstMessage);
     setAvatar((prev) => res.card.avatar || prev);
     setReferenceImages((prev) =>
       prev.length > 0 ? prev : res.card.referenceImages ?? [],
     );
     setTagsText(res.card.appearanceTags.join(', '));
+    setUserPersonaName(res.card.userPersonaName ?? '');
+    setUserPersona(res.card.userPersona ?? '');
   };
 
   const resetAll = () => {
@@ -126,10 +140,13 @@ export function CharacterCreatorModal({
     setName('');
     setTagline('');
     setSystemPrompt('');
+    setLowTierPrompt('');
     setFirstMessage('');
     setAvatar('');
     setReferenceImages([]);
     setTagsText('');
+    setUserPersonaName('');
+    setUserPersona('');
     setErrorMsg(null);
   };
 
@@ -162,6 +179,8 @@ export function CharacterCreatorModal({
         styleHint,
         generateWorldInfo: genWorldInfo,
         generateAppearanceTags: genAppearanceTags,
+        generateUserPersona: genUserPersona,
+        generateLowTierPrompt: genLowTierPrompt,
         refineInstruction: withRefine ? refineInstruction.trim() || null : null,
         currentDraft:
           withRefine && (name.trim() || systemPrompt.trim() || firstMessage.trim())
@@ -169,9 +188,12 @@ export function CharacterCreatorModal({
                 name: name.trim(),
                 tagline: tagline.trim(),
                 systemPrompt: systemPrompt.trim(),
+                lowTierPrompt: lowTierPrompt.trim(),
                 firstMessage: firstMessage.trim(),
                 appearanceTags: currentTags,
                 worldInfo: draftWorldInfo,
+                userPersonaName: userPersonaName.trim(),
+                userPersona: userPersona.trim(),
               }
             : null,
       });
@@ -180,6 +202,29 @@ export function CharacterCreatorModal({
       setErrorMsg(err instanceof Error ? err.message : '模型网关智能解析失败');
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handleAutoGenerateUserPersona = async () => {
+    if (!name.trim() && !systemPrompt.trim() && !sourceText.trim()) {
+      setErrorMsg('请先填写角色名称或角色设定，再自动生成对应用户人设');
+      return;
+    }
+    setErrorMsg(null);
+    setGeneratingUserPersona(true);
+    try {
+      const res = await generateUserPersona({
+        characterName: name.trim() || '未命名角色',
+        tagline: tagline.trim(),
+        systemPrompt: systemPrompt.trim(),
+        sourceText: sourceText.trim() || undefined,
+      });
+      setUserPersonaName(res.userPersonaName);
+      setUserPersona(res.userPersona);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '自动生成用户人设失败');
+    } finally {
+      setGeneratingUserPersona(false);
     }
   };
 
@@ -251,6 +296,7 @@ export function CharacterCreatorModal({
       tagline: tagline.trim() || '自定义 AI 角色',
       systemPrompt:
         systemPrompt.trim() || `你是 ${trimmedName}，请保持自然生动的对话风格。`,
+      lowTierPrompt: lowTierPrompt.trim(),
       firstMessage:
         firstMessage.trim() || `你好，我是 ${trimmedName}。很高兴能和你开启这段故事。`,
       appearanceTags: tags,
@@ -259,6 +305,8 @@ export function CharacterCreatorModal({
           ? draftWorldInfo.map((_, idx) => `wi-${now}-${idx}`)
           : editingCharacter?.worldInfoIds ?? [],
       referenceImages,
+      userPersonaName: userPersonaName.trim(),
+      userPersona: userPersona.trim(),
       createdAt: editingCharacter?.createdAt ?? now,
       updatedAt: now,
     };
@@ -267,6 +315,10 @@ export function CharacterCreatorModal({
   const handleSave = async (startChat: boolean) => {
     if (!name.trim() || saving) {
       setErrorMsg('请填写角色名称后再保存');
+      return;
+    }
+    if (!editingCharacter && !userPersona.trim()) {
+      setErrorMsg('请为该角色对话撰写对应的用户人设，或点击「AI 自动生成」/使用文档生成');
       return;
     }
     setSaving(true);
@@ -495,6 +547,16 @@ export function CharacterCreatorModal({
                     checked={genWorldInfo}
                     onChange={setGenWorldInfo}
                   />
+                  <ToggleRow
+                    label="自动生成对应用户人设"
+                    checked={genUserPersona}
+                    onChange={setGenUserPersona}
+                  />
+                  <ToggleRow
+                    label="同时为低档模型编译强化指令"
+                    checked={genLowTierPrompt}
+                    onChange={setGenLowTierPrompt}
+                  />
                 </div>
 
                 <button
@@ -638,6 +700,19 @@ export function CharacterCreatorModal({
                     </div>
 
                     <div>
+                      <label className="mb-1 block text-[11px] font-medium text-teal-700 dark:text-teal-300">
+                        低档模型强化指令（仅在低档日常聊天注入）
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={lowTierPrompt}
+                        onChange={(e) => setLowTierPrompt(e.target.value)}
+                        placeholder="高档模型提炼的精简性格铁律、Few-Shot 对话示范与防 OOC 禁区…"
+                        className="w-full rounded-xl border border-[#E5E7EB] bg-white p-2.5 text-xs leading-relaxed text-slate-800 outline-none focus:border-teal-500 dark:border-[#27323f] dark:bg-[#161d24] dark:text-slate-200"
+                      />
+                    </div>
+
+                    <div>
                       <label className="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
                         开场白预览
                       </label>
@@ -648,6 +723,17 @@ export function CharacterCreatorModal({
                         className="w-full rounded-xl border border-[#E5E7EB] bg-white p-2.5 text-xs leading-relaxed text-slate-800 outline-none focus:border-teal-500 dark:border-[#27323f] dark:bg-[#161d24] dark:text-slate-200"
                       />
                     </div>
+
+                    <UserPersonaEditorBlock
+                      userPersonaName={userPersonaName}
+                      userPersona={userPersona}
+                      onChangeName={setUserPersonaName}
+                      onChangePersona={setUserPersona}
+                      onAutoGenerate={() => void handleAutoGenerateUserPersona()}
+                      generating={generatingUserPersona}
+                      required={!editingCharacter}
+                      compact
+                    />
 
                     {draftWorldInfo.length > 0 && (
                       <div>
@@ -804,6 +890,18 @@ export function CharacterCreatorModal({
                   />
                 </div>
                 <div>
+                  <label className="mb-1 block text-xs font-medium text-teal-700 dark:text-teal-300">
+                    低档模型强化指令（仅低档日常聊天注入）
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={lowTierPrompt}
+                    onChange={(e) => setLowTierPrompt(e.target.value)}
+                    placeholder="可选：为低档/轻量模型补充精简口癖铁律、Few-Shot 对白示范与禁区…"
+                    className="w-full rounded-xl border border-[#E5E7EB] bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 outline-none focus:border-teal-500 dark:border-[#27323f] dark:bg-[#161d24] dark:text-slate-100"
+                  />
+                </div>
+                <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
                     开场白
                   </label>
@@ -826,6 +924,16 @@ export function CharacterCreatorModal({
                     className="w-full rounded-xl border border-[#E5E7EB] bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-teal-500 dark:border-[#27323f] dark:bg-[#161d24] dark:text-slate-100"
                   />
                 </div>
+
+                <UserPersonaEditorBlock
+                  userPersonaName={userPersonaName}
+                  userPersona={userPersona}
+                  onChangeName={setUserPersonaName}
+                  onChangePersona={setUserPersona}
+                  onAutoGenerate={() => void handleAutoGenerateUserPersona()}
+                  generating={generatingUserPersona}
+                  required={!editingCharacter}
+                />
 
                 <ReferenceImagesBlock
                   images={referenceImages}
@@ -895,7 +1003,17 @@ export function CharacterCreatorModal({
                   <p className="line-clamp-3 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                     {systemPrompt}
                   </p>
-                  <ReferenceImagesBlock
+                  <UserPersonaEditorBlock
+                  userPersonaName={userPersonaName}
+                  userPersona={userPersona}
+                  onChangeName={setUserPersonaName}
+                  onChangePersona={setUserPersona}
+                  onAutoGenerate={() => void handleAutoGenerateUserPersona()}
+                  generating={generatingUserPersona}
+                  required={!editingCharacter}
+                />
+
+                <ReferenceImagesBlock
                     images={referenceImages}
                     onAddClick={() => refImagesInputRef.current?.click()}
                     onRemove={(idx) =>
@@ -1028,6 +1146,70 @@ function ReferenceImagesBlock({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function UserPersonaEditorBlock({
+  userPersonaName,
+  userPersona,
+  onChangeName,
+  onChangePersona,
+  onAutoGenerate,
+  generating,
+  required = false,
+  compact = false,
+}: {
+  userPersonaName: string;
+  userPersona: string;
+  onChangeName: (v: string) => void;
+  onChangePersona: (v: string) => void;
+  onAutoGenerate: () => void;
+  generating: boolean;
+  required?: boolean;
+  compact?: boolean;
+}) {
+  return (
+    <div className="rounded-xl border border-[#E5E7EB] bg-white p-3 dark:border-[#27323f] dark:bg-[#161d24]">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-100">
+          <User className="text-accent h-3.5 w-3.5" />
+          <span>对应用户人设（User Persona）</span>
+          {required && <span className="text-rose-500">*</span>}
+        </div>
+        <button
+          type="button"
+          disabled={generating}
+          onClick={onAutoGenerate}
+          className="inline-flex items-center gap-1 rounded-lg border border-teal-500/30 bg-teal-500/10 px-2.5 py-1 text-[11px] font-medium text-teal-700 transition-colors hover:bg-teal-500/20 disabled:opacity-50 dark:text-teal-300"
+        >
+          {generating ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <Sparkles className="h-3 w-3" />
+          )}
+          <span>{generating ? '生成中…' : 'AI 自动生成'}</span>
+        </button>
+      </div>
+      <div className="space-y-2">
+        <input
+          value={userPersonaName}
+          onChange={(e) => onChangeName(e.target.value)}
+          placeholder="你在故事中的称呼/身份名（如：常客、见习星象师）"
+          className={`w-full rounded-xl border border-[#E5E7EB] bg-[#F7F8FA]/60 px-3 text-slate-900 outline-none focus:border-teal-500 dark:border-[#27323f] dark:bg-[#1f2933] dark:text-slate-100 ${
+            compact ? 'py-1.5 text-xs' : 'py-2 text-sm'
+          }`}
+        />
+        <textarea
+          rows={compact ? 3 : 3}
+          value={userPersona}
+          onChange={(e) => onChangePersona(e.target.value)}
+          placeholder="描述你在该对话中扮演的身份背景、性格特点、与当前角色的关系及互动方式…"
+          className={`w-full rounded-xl border border-[#E5E7EB] bg-[#F7F8FA]/60 px-3 py-2 leading-relaxed text-slate-900 outline-none focus:border-teal-500 dark:border-[#27323f] dark:bg-[#1f2933] dark:text-slate-100 ${
+            compact ? 'text-xs' : 'text-sm'
+          }`}
+        />
+      </div>
     </div>
   );
 }

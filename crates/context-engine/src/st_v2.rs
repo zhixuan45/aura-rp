@@ -152,10 +152,13 @@ pub fn parse_st_v2_with_world_info(
         avatar: String::new(),
         tagline,
         system_prompt: prompt_sections.join("\n\n"),
+        low_tier_prompt: String::new(),
         first_message: data.first_mes,
         appearance_tags: data.tags,
         reference_images: Vec::new(),
         world_info_ids,
+        user_persona_name: String::new(),
+        user_persona: String::new(),
         created_at: now,
         updated_at: now,
     };

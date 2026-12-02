@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  Crown,
   Film,
   ImagePlus,
   Maximize2,
@@ -14,6 +15,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  User,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -24,6 +26,7 @@ import type {
   CharacterCard,
   MediaAttachment,
   Message,
+  ModelTier,
   ProviderConfig,
   SendKeyMode,
   Session,
@@ -43,10 +46,10 @@ interface ChatViewProps {
   slashShortcutEnabled?: boolean;
   onBackMobile: () => void;
   onToggleDetail: () => void;
-  onSendMessage: (content: string) => Promise<void>;
+  onSendMessage: (content: string, tierOverride?: ModelTier) => Promise<void>;
   onSwitchBranch: (messageId: string, branchIndex: number) => Promise<void>;
   onEditMessage: (messageId: string, content: string) => Promise<void>;
-  onRegenerateMessage: (messageId: string) => Promise<void>;
+  onRegenerateMessage: (messageId: string, tierOverride?: ModelTier) => Promise<void>;
   onDeleteMessage: (messageId: string) => Promise<void>;
   onTriggerIllustration: (messageId: string) => Promise<void>;
   onOpenPvComposer: () => void;
@@ -62,7 +65,7 @@ function formatMessageTime(ts: number): string {
 }
 
 function shortModelLabel(provider?: ProviderConfig): string {
-  if (!provider) return 'Gemini Pro · 自动容灾';
+  if (!provider) return '未配置模型 · 去设置';
   return `${provider.model || provider.name} · 自动容灾`;
 }
 
@@ -90,6 +93,7 @@ export function ChatView({
   onOpenGatewaySettings,
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
+  const [tierMode, setTierMode] = useState<'default' | 'high'>('default');
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [previewImage, setPreviewImage] = useState<MediaAttachment | null>(null);
@@ -128,7 +132,7 @@ export function ChatView({
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
-    await onSendMessage(trimmed);
+    await onSendMessage(trimmed, tierMode === 'high' ? 'high' : undefined);
   };
 
   const handleTextChange = (value: string) => {
@@ -165,6 +169,34 @@ export function ChatView({
               <h2 className="truncate text-[15px] font-semibold text-slate-900 dark:text-slate-100">
                 {character?.name ?? session.title}
               </h2>
+              {(() => {
+                const personaName = (
+                  session.userPersonaName ||
+                  character?.userPersonaName ||
+                  ''
+                ).trim();
+                const hasPersona = Boolean(
+                  personaName ||
+                    (session.userPersona || character?.userPersona || '').trim(),
+                );
+                return (
+                  <button
+                    type="button"
+                    onClick={onToggleDetail}
+                    title="查看或修改当前对话的用户人设"
+                    className={`hidden items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors sm:inline-flex ${
+                      hasPersona
+                        ? 'bg-teal-500/10 text-teal-700 hover:bg-teal-500/20 dark:text-teal-300'
+                        : 'bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300'
+                    }`}
+                  >
+                    <User className="h-2.5 w-2.5" />
+                    <span className="max-w-[110px] truncate">
+                      {personaName ? `扮演：${personaName}` : hasPersona ? '已设用户人设' : '未设用户人设'}
+                    </span>
+                  </button>
+                );
+              })()}
             </div>
             <p className="truncate text-[11.5px] text-slate-500 dark:text-slate-400">
               {sending ? '正在构思回复…' : '在线 · 剧情对话中'}
@@ -173,6 +205,29 @@ export function ChatView({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {/* Tier toggle pill */}
+          <button
+            type="button"
+            onClick={() =>
+              setTierMode((cur) => (cur === 'default' ? 'high' : 'default'))
+            }
+            title={
+              tierMode === 'high'
+                ? '当前强制使用高档模型池回复（点击切回默认低档日常）'
+                : '默认按分层配置（日常聊天走低档模型），点击可切为高档回复'
+            }
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium transition-colors ${
+              tierMode === 'high'
+                ? 'border-amber-500/50 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                : 'border-[#E5E7EB] bg-[#F7F8FA] text-slate-600 hover:border-teal-500/40 dark:border-[#27323f] dark:bg-[#1f2933] dark:text-slate-300'
+            }`}
+          >
+            <Crown className="h-3 w-3" />
+            <span className="hidden sm:inline">
+              {tierMode === 'high' ? '高档对话' : '默认(低档)'}
+            </span>
+          </button>
+
           {/* Subtle clickable model pill */}
           <div className="relative">
             <button
@@ -183,7 +238,11 @@ export function ChatView({
               }}
               className="flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-[#F7F8FA] px-2.5 py-1 text-[11.5px] font-medium text-slate-600 transition-colors hover:border-teal-500/40 hover:text-teal-700 dark:border-[#27323f] dark:bg-[#1f2933] dark:text-slate-300 dark:hover:text-teal-300"
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  primaryProvider ? 'bg-emerald-500' : 'bg-amber-400'
+                }`}
+              />
               <span className="max-w-[140px] truncate sm:max-w-[200px]">
                 {shortModelLabel(primaryProvider)}
               </span>
@@ -195,10 +254,15 @@ export function ChatView({
                   主力模型切换 (供应商列表)
                 </div>
                 <div className="max-h-72 space-y-1.5 overflow-y-auto ml-scroll">
-                  {providers
-                    .filter((p) => p.enabled)
-                    .sort((a, b) => a.priority - b.priority)
-                    .map((prov) => {
+                  {providers.filter((p) => p.enabled).length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[#E5E7EB] px-3 py-4 text-center text-xs text-slate-500 dark:border-[#27323f] dark:text-slate-400">
+                      尚未配置可用模型节点，点击下方前往 API 设置添加
+                    </div>
+                  ) : (
+                    providers
+                      .filter((p) => p.enabled)
+                      .sort((a, b) => a.priority - b.priority)
+                      .map((prov) => {
                       const isPrimaryProv = primaryProvider?.id === prov.id;
                       const modelIds = effectiveModels(prov);
                       return (
@@ -244,7 +308,8 @@ export function ChatView({
                           </div>
                         </div>
                       );
-                    })}
+                    })
+                  )}
                 </div>
                 <div className="mt-1.5 border-t border-[#E5E7EB] pt-1.5 dark:border-[#27323f]">
                   <button
@@ -454,18 +519,30 @@ export function ChatView({
                     )}
 
                     {!isUser && (
-                      <button
-                        type="button"
-                        disabled={isRegenerating || sending}
-                        onClick={() => void onRegenerateMessage(msg.id)}
-                        title="重新生成回复（新增分支）"
-                        className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] text-slate-500 transition-colors hover:bg-black/5 hover:text-slate-800 disabled:opacity-45 dark:text-slate-400 dark:hover:bg-white/5 dark:hover:text-slate-200"
-                      >
-                        <RefreshCw
-                          className={`h-3 w-3 ${isRegenerating ? 'animate-spin' : ''}`}
-                        />
-                        <span>{isRegenerating ? '生成中…' : '重新生成'}</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={isRegenerating || sending}
+                          onClick={() => void onRegenerateMessage(msg.id)}
+                          title="重新生成回复（新增分支）"
+                          className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] text-slate-500 transition-colors hover:bg-black/5 hover:text-slate-800 disabled:opacity-45 dark:text-slate-400 dark:hover:bg-white/5 dark:hover:text-slate-200"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${isRegenerating ? 'animate-spin' : ''}`}
+                          />
+                          <span>{isRegenerating ? '生成中…' : '重新生成'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isRegenerating || sending}
+                          onClick={() => void onRegenerateMessage(msg.id, 'high')}
+                          title="临时使用高档模型重新生成此条回复"
+                          className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] text-amber-600 transition-colors hover:bg-amber-500/10 disabled:opacity-45 dark:text-amber-400"
+                        >
+                          <Crown className="h-3 w-3" />
+                          <span>高档重生成</span>
+                        </button>
+                      </>
                     )}
 
                     {!isEditing && (

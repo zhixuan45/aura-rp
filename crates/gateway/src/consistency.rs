@@ -1,7 +1,7 @@
 use mellowlight_core_types::{
     ChatMessage, ChatRequest, ConsistencyReport, ConsistencyWorkflowConfig, DialogueQuoteStyle,
-    MessageRole, ModelFamily, ModelProfileCalibration, ModelTuningProfile, ProviderConfig,
-    ProviderKind, TargetLength,
+    MessageRole, ModelFamily, ModelProfileCalibration, ModelTier, ModelTuningProfile,
+    ProviderConfig, ProviderKind, TargetLength,
 };
 use regex::Regex;
 
@@ -148,8 +148,35 @@ pub fn compile_request_for_provider(
     workflow: &ConsistencyWorkflowConfig,
     character_name: Option<&str>,
 ) -> ChatRequest {
+    compile_request_for_provider_with_tier(request, config, workflow, character_name, None, None)
+}
+
+pub fn compile_request_for_provider_with_tier(
+    request: &ChatRequest,
+    config: &ProviderConfig,
+    workflow: &ConsistencyWorkflowConfig,
+    character_name: Option<&str>,
+    active_tier: Option<ModelTier>,
+    low_tier_prompt: Option<&str>,
+) -> ChatRequest {
+    let low_guidance = if active_tier == Some(ModelTier::Low) {
+        low_tier_prompt.map(str::trim).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     if !workflow.enabled {
         let mut out = request.clone();
+        if let Some(guidance) = low_guidance {
+            if out.system_prompt.trim().is_empty() {
+                out.system_prompt = format!("### 低档模型强化指令\n{guidance}");
+            } else {
+                out.system_prompt = format!(
+                    "{}\n\n### 低档模型强化指令\n{guidance}",
+                    out.system_prompt.trim_end()
+                );
+            }
+        }
         inject_dynamic_context(&mut out.messages, request.dynamic_context.as_deref());
         out.dynamic_context = None;
         return out;
@@ -243,6 +270,18 @@ pub fn compile_request_for_provider(
         compiled_system.push_str(&format!(
             "\n\n### 角色设定（{char_label}）\n{persona_body}"
         ));
+    }
+
+    if let Some(guidance) = low_guidance {
+        if tuning.prefer_xml_sections {
+            compiled_system.push_str(&format!(
+                "\n\n<low_tier_guidance>\n{guidance}\n</low_tier_guidance>"
+            ));
+        } else {
+            compiled_system.push_str(&format!(
+                "\n\n### 低档模型强化指令\n{guidance}"
+            ));
+        }
     }
 
     let mut messages = request.messages.clone();
@@ -517,6 +556,8 @@ mod tests {
             models: vec![model.into()],
             rpm_limit: 60,
             tpm_limit: 100_000,
+            rpd_limit: 0,
+            model_rate_limits: Default::default(),
             safety_block_none: true,
             priority: 1,
             enabled: true,
@@ -707,5 +748,50 @@ mod tests {
             &wf,
         );
         assert!(kept_think.contains("<think>保留思考</think>"));
+    }
+
+    #[test]
+    fn injects_low_tier_guidance_only_for_low_tier() {
+        let wf = ConsistencyWorkflowConfig::default();
+        let gemini_cfg = cfg(
+            "g",
+            ProviderKind::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-flash",
+        );
+        let req = ChatRequest {
+            session_id: "s1".into(),
+            system_prompt: "你是白露。".into(),
+            dynamic_context: None,
+            messages: vec![ChatMessage {
+                role: MessageRole::User,
+                content: "早安".into(),
+            }],
+            temperature: Some(0.8),
+            max_tokens: Some(512),
+            cache_mode: CacheActivityMode::Cold,
+        };
+
+        let low_req = compile_request_for_provider_with_tier(
+            &req,
+            &gemini_cfg,
+            &wf,
+            Some("白露"),
+            Some(ModelTier::Low),
+            Some("严格使用「」包裹对话，禁止替用户行动。"),
+        );
+        assert!(low_req.system_prompt.contains("<low_tier_guidance>"));
+        assert!(low_req.system_prompt.contains("禁止替用户行动"));
+
+        let high_req = compile_request_for_provider_with_tier(
+            &req,
+            &gemini_cfg,
+            &wf,
+            Some("白露"),
+            Some(ModelTier::High),
+            Some("严格使用「」包裹对话，禁止替用户行动。"),
+        );
+        assert!(!high_req.system_prompt.contains("<low_tier_guidance>"));
+        assert!(!high_req.system_prompt.contains("禁止替用户行动"));
     }
 }

@@ -36,6 +36,7 @@ pub fn run() {
             commands::upsert_character,
             commands::list_sessions,
             commands::create_session,
+            commands::update_session_persona,
             commands::list_messages,
             commands::send_message,
             commands::switch_message_branch,
@@ -43,6 +44,7 @@ pub fn run() {
             commands::upsert_provider,
             commands::trigger_scene_illustration,
             commands::generate_character_from_doc,
+            commands::generate_user_persona,
             commands::test_provider_connection,
             commands::get_vault_status,
             commands::unlock_vault,
@@ -67,6 +69,10 @@ pub fn run() {
             commands::get_memory_budget_stats,
             commands::consolidate_session_memories,
             commands::delete_memory_entry,
+            commands::get_model_tier_config,
+            commands::update_model_tier_config,
+            commands::auto_tune_low_tier_model,
+            commands::compile_character_low_tier_guide,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mellowlight tauri application");

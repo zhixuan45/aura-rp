@@ -1,20 +1,20 @@
 use std::sync::Arc;
 
 use mellowlight_core_types::{
-    ChatChunk, ChatRequest, ConsistencyWorkflowConfig, CoreError, CoreResult, ProviderConfig,
-    ProviderKind, TokenUsage,
+    ChatChunk, ChatRequest, ConsistencyWorkflowConfig, CoreError, CoreResult, ModelTier,
+    ProviderConfig, ProviderKind, TokenUsage,
 };
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::consistency::{
-    compile_request_for_provider, normalize_response_for_provider, resolve_model_tuning,
+    compile_request_for_provider_with_tier, normalize_response_for_provider, resolve_model_tuning,
 };
 use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiCompatProvider;
 use crate::provider::{ChatCompletion, ChatProvider, ChatStream};
-use crate::rate_limit::RateLimiter;
+use crate::rate_limit::{RateLimiter, RateLimiterRegistry};
 
 pub const DEFAULT_REFUSAL_MARKERS: [&str; 6] = [
     "i cannot fulfill this request",
@@ -34,7 +34,21 @@ pub struct RouterEntry {
 
 impl RouterEntry {
     pub fn new(config: ProviderConfig, provider: Arc<dyn ChatProvider>) -> Self {
-        let rate_limiter = RateLimiter::new(config.rpm_limit, config.tpm_limit);
+        let limits = config.effective_rate_limit(&config.model);
+        let rate_limiter =
+            RateLimiter::with_limits(limits.rpm_limit, limits.tpm_limit, limits.rpd_limit);
+        Self {
+            config,
+            provider,
+            rate_limiter,
+        }
+    }
+
+    pub fn with_rate_limiter(
+        config: ProviderConfig,
+        provider: Arc<dyn ChatProvider>,
+        rate_limiter: RateLimiter,
+    ) -> Self {
         Self {
             config,
             provider,
@@ -51,6 +65,8 @@ pub struct FailoverRouter {
     wait_for_rate_limit: bool,
     consistency: Option<ConsistencyWorkflowConfig>,
     character_name: Option<String>,
+    active_tier: Option<ModelTier>,
+    low_tier_prompt: Option<String>,
 }
 
 impl FailoverRouter {
@@ -67,6 +83,8 @@ impl FailoverRouter {
             wait_for_rate_limit: false,
             consistency: None,
             character_name: None,
+            active_tier: None,
+            low_tier_prompt: None,
         }
     }
 
@@ -82,6 +100,28 @@ impl FailoverRouter {
                     }
                 };
                 RouterEntry::new(cfg, provider)
+            })
+            .collect();
+        Self::new(entries)
+    }
+
+    pub fn from_configs_with_registry(
+        configs: Vec<(ProviderConfig, String)>,
+        registry: &RateLimiterRegistry,
+    ) -> Self {
+        let entries = configs
+            .into_iter()
+            .filter(|(cfg, _)| cfg.enabled)
+            .map(|(cfg, api_key)| {
+                let provider: Arc<dyn ChatProvider> = match cfg.kind {
+                    ProviderKind::Gemini => Arc::new(GeminiProvider::new(cfg.clone(), api_key)),
+                    ProviderKind::OpenAiCompat => {
+                        Arc::new(OpenAiCompatProvider::new(cfg.clone(), api_key))
+                    }
+                };
+                let limits = cfg.effective_rate_limit(&cfg.model);
+                let rate_limiter = registry.get_or_create(&cfg.id, &cfg.model, limits);
+                RouterEntry::with_rate_limiter(cfg, provider, rate_limiter)
             })
             .collect();
         Self::new(entries)
@@ -108,6 +148,16 @@ impl FailoverRouter {
     ) -> Self {
         self.consistency = Some(workflow);
         self.character_name = character_name;
+        self
+    }
+
+    pub fn with_tier_guidance(
+        mut self,
+        tier: Option<ModelTier>,
+        low_tier_prompt: Option<String>,
+    ) -> Self {
+        self.active_tier = tier;
+        self.low_tier_prompt = low_tier_prompt;
         self
     }
 
@@ -168,19 +218,37 @@ impl FailoverRouter {
         for entry in &self.entries {
             let active_workflow = self.consistency.as_ref().filter(|w| w.enabled);
             let compiled_request = match active_workflow {
-                Some(wf) => compile_request_for_provider(
+                Some(wf) => compile_request_for_provider_with_tier(
                     request,
                     &entry.config,
                     wf,
                     self.character_name.as_deref(),
+                    self.active_tier,
+                    self.low_tier_prompt.as_deref(),
                 ),
-                None => request.clone(),
+                None => compile_request_for_provider_with_tier(
+                    request,
+                    &entry.config,
+                    &ConsistencyWorkflowConfig {
+                        enabled: false,
+                        ..ConsistencyWorkflowConfig::default()
+                    },
+                    self.character_name.as_deref(),
+                    self.active_tier,
+                    self.low_tier_prompt.as_deref(),
+                ),
             };
             let estimated_tokens = Self::estimate_tokens(&compiled_request);
 
             if self.wait_for_rate_limit {
                 entry.rate_limiter.acquire(estimated_tokens).await?;
             } else if let Err(err) = entry.rate_limiter.try_acquire(estimated_tokens) {
+                tracing::info!(
+                    provider = %entry.config.id,
+                    model = %entry.config.model,
+                    reason = %err,
+                    "rate limit reached, routing to next model in chain"
+                );
                 last_error = Some(err);
                 continue;
             }
@@ -188,8 +256,12 @@ impl FailoverRouter {
             let mut stream = match entry.provider.stream_chat(&compiled_request).await {
                 Ok(s) => s,
                 Err(err) if Self::is_failover_error(&err) => {
+                    if matches!(err, CoreError::HttpStatus { status: 429, .. }) {
+                        entry.rate_limiter.record_upstream_rate_limit(30_000);
+                    }
                     tracing::warn!(
                         provider = %entry.config.id,
+                        model = %entry.config.model,
                         error = %err,
                         "provider call failed, failing over"
                     );
@@ -288,8 +360,12 @@ impl FailoverRouter {
 
             if let Some(err) = stream_failed {
                 if Self::is_failover_error(&err) {
+                    if matches!(err, CoreError::HttpStatus { status: 429, .. }) {
+                        entry.rate_limiter.record_upstream_rate_limit(30_000);
+                    }
                     tracing::warn!(
                         provider = %entry.config.id,
+                        model = %entry.config.model,
                         error = %err,
                         "stream failed during prefix inspection, failing over"
                     );
@@ -368,6 +444,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+    use crate::compile_request_for_provider;
     use crate::gemini::{build_gemini_payload, parse_gemini_sse_line, GEMINI_HARM_CATEGORIES};
     use crate::openai::{
         build_openai_payload, build_openai_payload_for_endpoint, parse_openai_sse_line,
@@ -474,6 +551,8 @@ mod tests {
             models: vec![format!("{id}-model")],
             rpm_limit: rpm,
             tpm_limit: tpm,
+            rpd_limit: 0,
+            model_rate_limits: Default::default(),
             safety_block_none: true,
             priority,
             enabled: true,
@@ -913,5 +992,133 @@ mod tests {
                 cache_write_tokens: Some(1400),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn shared_registry_routes_to_next_same_tier_model_on_rpd_rpm_and_429() {
+        let registry = RateLimiterRegistry::new();
+
+        // Model 1 has RPD = 1; Model 2 is unlimited within the same tier
+        let mut cfg1 = provider_cfg("p1", 0, 60, 100_000);
+        cfg1.model = "low-model-a".into();
+        cfg1.models = vec!["low-model-a".into()];
+        cfg1.model_rate_limits.insert(
+            "low-model-a".into(),
+            mellowlight_core_types::ModelRateLimitConfig {
+                rpm_limit: 60,
+                tpm_limit: 100_000,
+                rpd_limit: 1,
+            },
+        );
+
+        let mut cfg2 = provider_cfg("p2", 1, 60, 100_000);
+        cfg2.model = "low-model-b".into();
+        cfg2.models = vec!["low-model-b".into()];
+
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+
+        let make_router = |beh_a: MockBehavior| {
+            let e1 = RouterEntry::with_rate_limiter(
+                cfg1.clone(),
+                Arc::new(MockProvider {
+                    id: "p1".into(),
+                    model: "low-model-a".into(),
+                    calls: calls_a.clone(),
+                    behavior: beh_a,
+                }),
+                registry.get_or_create(&cfg1.id, &cfg1.model, cfg1.effective_rate_limit(&cfg1.model)),
+            );
+            let e2 = RouterEntry::with_rate_limiter(
+                cfg2.clone(),
+                Arc::new(MockProvider {
+                    id: "p2".into(),
+                    model: "low-model-b".into(),
+                    calls: calls_b.clone(),
+                    behavior: MockBehavior::Success(vec!["from-b"]),
+                }),
+                registry.get_or_create(&cfg2.id, &cfg2.model, cfg2.effective_rate_limit(&cfg2.model)),
+            );
+            FailoverRouter::new(vec![e1, e2])
+        };
+
+        // 1st request goes to model-a
+        let r1 = make_router(MockBehavior::Success(vec!["from-a"]))
+            .complete_chat(&sample_request())
+            .await
+            .unwrap();
+        assert_eq!(r1.content, "from-a");
+        assert_eq!(r1.model_used.as_deref(), Some("low-model-a"));
+
+        // 2nd request exceeds RPD=1 on model-a -> automatically diverted to low-model-b
+        let r2 = make_router(MockBehavior::Success(vec!["from-a"]))
+            .complete_chat(&sample_request())
+            .await
+            .unwrap();
+        assert_eq!(r2.content, "from-b");
+        assert_eq!(r2.model_used.as_deref(), Some("low-model-b"));
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+        // Now test upstream 429 cooldown on another pair
+        let registry429 = RateLimiterRegistry::new();
+        let mut cfg_hot = provider_cfg("hot", 0, 60, 100_000);
+        cfg_hot.model = "m-hot".into();
+        let mut cfg_cool = provider_cfg("cool", 1, 60, 100_000);
+        cfg_cool.model = "m-cool".into();
+        let hot_calls = Arc::new(AtomicUsize::new(0));
+        let cool_calls = Arc::new(AtomicUsize::new(0));
+
+        let build_429_router = |beh_hot: MockBehavior| {
+            let e1 = RouterEntry::with_rate_limiter(
+                cfg_hot.clone(),
+                Arc::new(MockProvider {
+                    id: "hot".into(),
+                    model: "m-hot".into(),
+                    calls: hot_calls.clone(),
+                    behavior: beh_hot,
+                }),
+                registry429.get_or_create(
+                    &cfg_hot.id,
+                    &cfg_hot.model,
+                    cfg_hot.effective_rate_limit(&cfg_hot.model),
+                ),
+            );
+            let e2 = RouterEntry::with_rate_limiter(
+                cfg_cool.clone(),
+                Arc::new(MockProvider {
+                    id: "cool".into(),
+                    model: "m-cool".into(),
+                    calls: cool_calls.clone(),
+                    behavior: MockBehavior::Success(vec!["cool-ok"]),
+                }),
+                registry429.get_or_create(
+                    &cfg_cool.id,
+                    &cfg_cool.model,
+                    cfg_cool.effective_rate_limit(&cfg_cool.model),
+                ),
+            );
+            FailoverRouter::new(vec![e1, e2])
+        };
+
+        // 1st call hits upstream 429 on m-hot -> fails over to m-cool & puts m-hot in cooldown
+        let first = build_429_router(MockBehavior::FailInit(CoreError::HttpStatus {
+            status: 429,
+            message: "quota exceeded".into(),
+        }))
+        .complete_chat(&sample_request())
+        .await
+        .unwrap();
+        assert_eq!(first.model_used.as_deref(), Some("m-cool"));
+        assert_eq!(hot_calls.load(Ordering::SeqCst), 1);
+
+        // 2nd call skips m-hot completely without hitting its provider again
+        let second = build_429_router(MockBehavior::Success(vec!["should-skip"]))
+            .complete_chat(&sample_request())
+            .await
+            .unwrap();
+        assert_eq!(second.model_used.as_deref(), Some("m-cool"));
+        assert_eq!(hot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cool_calls.load(Ordering::SeqCst), 2);
     }
 }

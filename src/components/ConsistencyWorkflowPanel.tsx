@@ -7,6 +7,7 @@ import {
   Play,
   RotateCcw,
   Sparkles,
+  Wand2,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import {
@@ -14,6 +15,7 @@ import {
   MODEL_TUNING_TEMPLATES,
 } from '../data/demoData';
 import {
+  autoTuneLowTierModel,
   effectiveModels,
   getConsistencyConfig,
   previewConsistencyWorkflow,
@@ -103,6 +105,11 @@ export function ConsistencyWorkflowPanel({
     Record<string, ConsistencyPreviewResult>
   >({});
   const [previewingKey, setPreviewingKey] = useState<string | null>(null);
+  const [tuneFeedbackByKey, setTuneFeedbackByKey] = useState<Record<string, string>>({});
+  const [tuningKey, setTuningKey] = useState<string | null>(null);
+  const [tuneResultByKey, setTuneResultByKey] = useState<
+    Record<string, { rationale: string; highTierModelUsed?: string | null; error?: string }>
+  >({});
 
   useEffect(() => {
     void getConsistencyConfig()
@@ -209,6 +216,44 @@ export function ConsistencyWorkflowPanel({
       setPreviewByKey((prev) => ({ ...prev, [key]: res }));
     } finally {
       setPreviewingKey(null);
+    }
+  };
+
+  const handleAutoTuneModel = async (prov: ProviderConfig, modelId: string) => {
+    const key = `${prov.id}::${modelId}`;
+    setTuningKey(key);
+    setTuneResultByKey((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    try {
+      const res = await autoTuneLowTierModel({
+        providerId: prov.id,
+        modelId,
+        feedback: tuneFeedbackByKey[key] ?? '',
+      });
+      updateDraft(key, {
+        ...res.profile,
+        modelKey: key,
+      });
+      setTuneResultByKey((prev) => ({
+        ...prev,
+        [key]: {
+          rationale: res.rationale,
+          highTierModelUsed: res.highTierModelUsed,
+        },
+      }));
+    } catch (err) {
+      setTuneResultByKey((prev) => ({
+        ...prev,
+        [key]: {
+          rationale: '',
+          error: err instanceof Error ? err.message : '高档智能微调失败',
+        },
+      }));
+    } finally {
+      setTuningKey(null);
     }
   };
 
@@ -382,8 +427,10 @@ export function ConsistencyWorkflowPanel({
               const expanded = expandedKey === key;
               const tuning = getActiveTuning(provider, modelId);
               const tplLabel =
-                MODEL_TUNING_TEMPLATES.find((t) => t.id === tuning.templateId)
-                  ?.label ?? '自定义';
+                tuning.templateId === 'high_tier_tuned'
+                  ? '高档智能微调'
+                  : MODEL_TUNING_TEMPLATES.find((t) => t.id === tuning.templateId)
+                      ?.label ?? '自定义';
               const offsetStr =
                 tuning.temperatureOffset > 0
                   ? `+${tuning.temperatureOffset.toFixed(2)}`
@@ -500,6 +547,66 @@ export function ConsistencyWorkflowPanel({
                           placeholder={`为 ${modelId} 编写专属微调指令，如语气、篇幅或防跳戏约束…`}
                           className="w-full rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] p-2.5 text-xs leading-relaxed text-slate-800 outline-none focus:border-teal-500 dark:border-[#343840] dark:bg-[#1a1c21] dark:text-slate-100"
                         />
+                      </div>
+
+                      {/* High-tier Smart Tuning Card */}
+                      <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 dark:border-amber-400/25 dark:bg-amber-500/8">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                            <Wand2 className="h-3.5 w-3.5" />
+                            <span>高档模型智能微调（生成并回填上方指令与参数）</span>
+                          </div>
+                        </div>
+                        <div className="flex flex-col gap-2 sm:flex-row">
+                          <input
+                            value={tuneFeedbackByKey[key] ?? ''}
+                            onChange={(e) =>
+                              setTuneFeedbackByKey((prev) => ({
+                                ...prev,
+                                [key]: e.target.value,
+                              }))
+                            }
+                            placeholder="例：对话偏短、偶尔跳出角色、容易替我决定行动"
+                            className="flex-1 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-amber-500 dark:border-[#343840] dark:bg-[#1a1c21] dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            disabled={tuningKey === key}
+                            onClick={() => void handleAutoTuneModel(provider, modelId)}
+                            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-600 disabled:opacity-50"
+                          >
+                            {tuningKey === key ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Wand2 className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {tuningKey === key
+                                ? '高档推演中…'
+                                : '请高档模型生成微调指令'}
+                            </span>
+                          </button>
+                        </div>
+                        {tuneResultByKey[key]?.error && (
+                          <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                            {tuneResultByKey[key].error}
+                          </p>
+                        )}
+                        {tuneResultByKey[key]?.rationale && (
+                          <div className="rounded-lg bg-white/85 px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-700 dark:bg-[#1a1c21]/85 dark:text-slate-200">
+                            <span className="font-semibold text-amber-700 dark:text-amber-300">
+                              调优说明
+                              {tuneResultByKey[key].highTierModelUsed
+                                ? `（${tuneResultByKey[key].highTierModelUsed}）`
+                                : ''}
+                              ：
+                            </span>
+                            {tuneResultByKey[key].rationale}
+                            <span className="ml-1 text-slate-400">
+                              （已回填到草稿，点击下方「保存微调」即可生效）
+                            </span>
+                          </div>
+                        )}
                       </div>
 
                       {/* Per-Model Calibration Switches & Temperature Slider */}

@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Cpu,
   Download,
   Film,
@@ -45,6 +46,7 @@ import type {
 import { ConsistencyWorkflowPanel } from './ConsistencyWorkflowPanel';
 import { getLocalizedAppName } from '../utils/appBrand';
 import { MediaProvidersSection } from './MediaProvidersSection';
+import { ModelTierRoutingPanel } from './ModelTierRoutingPanel';
 import { ProviderModelsRow } from './ProviderModelsRow';
 import { VaultSecurityPanel } from './VaultSecurityPanel';
 
@@ -73,6 +75,7 @@ interface SettingsViewProps {
   onDeleteMediaProvider: (providerId: string) => Promise<void>;
   onMoveMediaProviderPriority: (providerId: string, direction: 'up' | 'down') => Promise<void>;
   onExportBackup: () => void;
+  onOpenOnboarding?: () => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -143,6 +146,7 @@ export function SettingsView({
   onDeleteMediaProvider,
   onMoveMediaProviderPriority,
   onExportBackup,
+  onOpenOnboarding,
   onShowToast,
 }: SettingsViewProps) {
   const [activeCategory, setActiveCategory] = useState<SettingsCategory>(initialCategory);
@@ -209,6 +213,8 @@ export function SettingsView({
       models: parsedModels,
       rpmLimit: 60,
       tpmLimit: 120000,
+      rpdLimit: 0,
+      modelRateLimits: {},
       safetyBlockNone: kind === 'gemini',
       priority: nextPriority,
       enabled: true,
@@ -463,13 +469,29 @@ export function SettingsView({
                           ? '/data/user/0/com.mellowlight.app/files/media/'
                           : 'AppLocalData\\mellowlight\\media\\'
                       }
-                      last
+                      last={!onOpenOnboarding}
                     >
                       <span className="inline-flex items-center gap-1 rounded-lg bg-[#F7F8FA] px-2.5 py-1.5 text-xs text-slate-600 dark:bg-[#2b2e34] dark:text-slate-300">
                         <FolderOpen className="h-3.5 w-3.5" />
                         <span>自动管理</span>
                       </span>
                     </SettingRow>
+                    {onOpenOnboarding && (
+                      <SettingRow
+                        label="新手引导"
+                        subtitle="重新查看模型配置、角色创建与快捷操作指南"
+                        last
+                      >
+                        <button
+                          type="button"
+                          onClick={onOpenOnboarding}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-[#F7F8FA] px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-teal-500/40 dark:border-[#343840] dark:bg-[#2b2e34] dark:text-slate-200"
+                        >
+                          <Compass className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                          <span>重新打开引导</span>
+                        </button>
+                      </SettingRow>
+                    )}
                   </SettingsCard>
                 </div>
               </div>
@@ -579,7 +601,29 @@ export function SettingsView({
 
                 {/* Provider Cards */}
                 <div className="space-y-3">
-                  {sortedProviders.map((prov, index) => {
+                  {sortedProviders.length === 0 && !addingProvider ? (
+                    <SettingsCard className="border-dashed p-6 text-center">
+                      <Cpu className="mx-auto h-7 w-7 text-slate-400" />
+                      <p className="mt-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        尚未配置任何模型供应商
+                      </p>
+                      <p className="mt-1 text-[11.5px] text-slate-500 dark:text-slate-400">
+                        添加 Gemini、OpenAI 兼容接口或本地 Ollama 节点后即可开启实时 AI 对话。
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          applyPreset('gemini');
+                          setAddingProvider(true);
+                        }}
+                        className="bg-accent mt-4 inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium text-white"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>添加第一个供应商</span>
+                      </button>
+                    </SettingsCard>
+                  ) : (
+                    sortedProviders.map((prov, index) => {
                     const isGemini = prov.kind === 'gemini';
                     const isEditingKey = editingKeyId === prov.id;
                     const isKeyConfigured = !isTauriRuntime()
@@ -713,6 +757,25 @@ export function SettingsView({
                           <ProviderModelsRow
                             models={effectiveModels(prov)}
                             activeModel={prov.model}
+                            enableRateLimitCard
+                            defaultRateLimit={{
+                              rpmLimit: prov.rpmLimit,
+                              tpmLimit: prov.tpmLimit,
+                              rpdLimit: prov.rpdLimit ?? 0,
+                            }}
+                            modelRateLimits={prov.modelRateLimits}
+                            onUpdateModelRateLimit={(modelId, limit) => {
+                              const nextLimits = { ...(prov.modelRateLimits ?? {}) };
+                              if (limit === null) {
+                                delete nextLimits[modelId];
+                              } else {
+                                nextLimits[modelId] = limit;
+                              }
+                              void onSaveProvider({
+                                ...prov,
+                                modelRateLimits: nextLimits,
+                              });
+                            }}
                             onSelectModel={(modelId) => {
                               if (modelId !== prov.model) {
                                 void onSaveProvider({ ...prov, model: modelId });
@@ -734,6 +797,8 @@ export function SettingsView({
                                 (m) => m !== modelId,
                               );
                               if (remaining.length === 0) return;
+                              const nextLimits = { ...(prov.modelRateLimits ?? {}) };
+                              delete nextLimits[modelId];
                               void onSaveProvider({
                                 ...prov,
                                 model:
@@ -741,21 +806,23 @@ export function SettingsView({
                                     ? remaining[0]
                                     : prov.model,
                                 models: remaining,
+                                modelRateLimits: nextLimits,
                               });
                             }}
                           />
                         </div>
 
-                        {/* RPM / TPM / BLOCK_NONE / Key */}
+                        {/* RPM / TPM / RPD / BLOCK_NONE / Key */}
                         <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[#E5E7EB] pt-3 text-xs dark:border-[#2e3239]">
                           <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-                            <span>RPM</span>
+                            <span>默认 RPM</span>
                             <input
                               type="number"
+                              min={0}
                               defaultValue={prov.rpmLimit}
                               onBlur={(e) => {
                                 const v = Number.parseInt(e.target.value, 10);
-                                if (Number.isFinite(v) && v > 0 && v !== prov.rpmLimit) {
+                                if (Number.isFinite(v) && v >= 0 && v !== prov.rpmLimit) {
                                   void onSaveProvider({ ...prov, rpmLimit: v });
                                 }
                               }}
@@ -764,17 +831,36 @@ export function SettingsView({
                           </label>
 
                           <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-                            <span>TPM</span>
+                            <span>默认 TPM</span>
                             <input
                               type="number"
+                              min={0}
                               defaultValue={prov.tpmLimit}
                               onBlur={(e) => {
                                 const v = Number.parseInt(e.target.value, 10);
-                                if (Number.isFinite(v) && v > 0 && v !== prov.tpmLimit) {
+                                if (Number.isFinite(v) && v >= 0 && v !== prov.tpmLimit) {
                                   void onSaveProvider({ ...prov, tpmLimit: v });
                                 }
                               }}
                               className="w-22 rounded-lg border border-[#E5E7EB] bg-[#F7F8FA] px-2 py-1 text-xs text-slate-900 outline-none dark:border-[#343840] dark:bg-[#2b2e34] dark:text-slate-100"
+                            />
+                          </label>
+
+                          <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                            <span>默认 RPD</span>
+                            <input
+                              type="number"
+                              min={0}
+                              defaultValue={prov.rpdLimit ?? 0}
+                              title="每日请求上限（0 表示不限）"
+                              onBlur={(e) => {
+                                const v = Number.parseInt(e.target.value, 10);
+                                const cur = prov.rpdLimit ?? 0;
+                                if (Number.isFinite(v) && v >= 0 && v !== cur) {
+                                  void onSaveProvider({ ...prov, rpdLimit: v });
+                                }
+                              }}
+                              className="w-18 rounded-lg border border-[#E5E7EB] bg-[#F7F8FA] px-2 py-1 text-xs text-slate-900 outline-none dark:border-[#343840] dark:bg-[#2b2e34] dark:text-slate-100"
                             />
                           </label>
 
@@ -838,8 +924,16 @@ export function SettingsView({
                         )}
                       </SettingsCard>
                     );
-                  })}
+                  })
+                  )}
                 </div>
+
+                {/* 高/低两档模型分层路由 */}
+                <ModelTierRoutingPanel
+                  providers={providers}
+                  onSaveProvider={onSaveProvider}
+                  onShowToast={onShowToast}
+                />
 
                 {/* 跨模型一致性工作流 */}
                 <ConsistencyWorkflowPanel providers={providers} />

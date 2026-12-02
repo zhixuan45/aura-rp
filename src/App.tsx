@@ -1,12 +1,15 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { CreatorTab } from './components/CharacterCreatorModal';
 import { CharacterDetailDrawer } from './components/CharacterDetailDrawer';
 import { CharactersView } from './components/CharactersView';
 import { ChatView } from './components/ChatView';
 import { GalleryView } from './components/GalleryView';
 import { DesktopNavRail, MobileBottomBar } from './components/NavRail';
+import { OnboardingGuide } from './components/OnboardingGuide';
 import { SessionList } from './components/SessionList';
 import { SettingsView, type SettingsCategory } from './components/SettingsView';
+import { WelcomeGuidePanel } from './components/WelcomeGuidePanel';
 import { DEFAULT_APP_SETTINGS } from './data/demoData';
 import {
   createSession,
@@ -28,6 +31,7 @@ import {
   subscribeChatEvents,
   switchMessageBranch,
   triggerSceneIllustration,
+  updateSessionPersona,
   upsertCharacter,
   upsertMediaProvider,
   upsertProvider,
@@ -37,6 +41,7 @@ import type {
   CharacterCard,
   MediaProviderConfig,
   Message,
+  ModelTier,
   NavTab,
   PlatformInfo,
   ProviderConfig,
@@ -46,6 +51,7 @@ import type {
 import { getLocalizedAppName } from './utils/appBrand';
 
 const SETTINGS_STORAGE_KEY = 'mellowlight-settings';
+const ONBOARDING_STORAGE_KEY = 'mellowlight-onboarding-completed';
 
 function loadSavedSettings(): AppSettings {
   try {
@@ -93,6 +99,9 @@ export default function App() {
   const [illustratingMsgId, setIllustratingMsgId] = useState<string | null>(null);
   const [regeneratingMsgId, setRegeneratingMsgId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [bootstrapped, setBootstrapped] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [pendingCreatorTab, setPendingCreatorTab] = useState<CreatorTab | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -185,6 +194,10 @@ export default function App() {
         if (mounted) {
           showToast(err instanceof Error ? err.message : '初始化数据失败');
         }
+      } finally {
+        if (mounted) {
+          setBootstrapped(true);
+        }
       }
     })();
 
@@ -192,6 +205,19 @@ export default function App() {
       mounted = false;
     };
   }, [showToast]);
+
+  useEffect(() => {
+    if (!bootstrapped) return;
+    let completed = false;
+    try {
+      completed = localStorage.getItem(ONBOARDING_STORAGE_KEY) === 'true';
+    } catch {
+      completed = false;
+    }
+    if (!completed && characters.length === 0 && sessions.length === 0 && providers.length === 0) {
+      setOnboardingOpen(true);
+    }
+  }, [bootstrapped, characters.length, sessions.length, providers.length]);
 
   // Subscribe to Tauri streaming chunks when running in native shell
   useEffect(() => {
@@ -291,7 +317,7 @@ export default function App() {
   }, []);
 
   const handleSendMessage = useCallback(
-    async (content: string) => {
+    async (content: string, tierOverride?: ModelTier) => {
       if (!activeSession || sending) return;
       const sid = activeSession.id;
       const optimisticId = `temp-u-${Date.now()}`;
@@ -323,7 +349,7 @@ export default function App() {
 
       setSending(true);
       try {
-        await sendMessage(sid, content);
+        await sendMessage(sid, content, tierOverride);
         const [updatedMsgs, updatedSessions] = await Promise.all([
           listMessages(sid),
           listSessions(),
@@ -374,11 +400,15 @@ export default function App() {
   );
 
   const handleRegenerateMessage = useCallback(
-    async (messageId: string) => {
+    async (messageId: string, tierOverride?: ModelTier) => {
       if (!activeSession || regeneratingMsgId) return;
       setRegeneratingMsgId(messageId);
       try {
-        const updated = await regenerateMessage(activeSession.id, messageId);
+        const updated = await regenerateMessage(
+          activeSession.id,
+          messageId,
+          tierOverride,
+        );
         setMessagesBySession((prev) => ({
           ...prev,
           [activeSession.id]: (prev[activeSession.id] ?? []).map((m) =>
@@ -386,7 +416,11 @@ export default function App() {
           ),
         }));
         setSessions(await listSessions());
-        showToast(`已生成新回复分支 (${updated.activeBranch + 1}/${updated.branches.length})`);
+        showToast(
+          tierOverride === 'high'
+            ? `已使用高档模型生成新分支 (${updated.activeBranch + 1}/${updated.branches.length})`
+            : `已生成新回复分支 (${updated.activeBranch + 1}/${updated.branches.length})`,
+        );
       } catch (err) {
         showToast(err instanceof Error ? err.message : '重新生成失败');
       } finally {
@@ -483,6 +517,19 @@ export default function App() {
     [showToast],
   );
 
+  const handleUpdateSessionPersona = useCallback(
+    async (sessionId: string, userPersonaName: string, userPersona: string) => {
+      const updated = await updateSessionPersona(
+        sessionId,
+        userPersonaName,
+        userPersona,
+      );
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+      showToast('已更新当前对话的用户人设');
+    },
+    [showToast],
+  );
+
   const handleDeleteCharacter = useCallback(
     async (characterId: string) => {
       try {
@@ -508,10 +555,6 @@ export default function App() {
 
   const handleDeleteProvider = useCallback(
     async (providerId: string) => {
-      if (providers.length <= 1) {
-        showToast('至少保留一个模型供应商节点');
-        return;
-      }
       try {
         await deleteProvider(providerId);
         setProviders(await listProviders());
@@ -520,7 +563,7 @@ export default function App() {
         showToast(err instanceof Error ? err.message : '删除节点失败');
       }
     },
-    [providers.length, showToast],
+    [showToast],
   );
 
   const handleSwitchPrimaryProvider = useCallback(
@@ -584,10 +627,6 @@ export default function App() {
 
   const handleDeleteMediaProvider = useCallback(
     async (providerId: string) => {
-      if (mediaProviders.length <= 1) {
-        showToast('至少保留一个多模态供应商');
-        return;
-      }
       try {
         await deleteMediaProvider(providerId);
         setMediaProviders(await listMediaProviders());
@@ -596,7 +635,7 @@ export default function App() {
         showToast(err instanceof Error ? err.message : '删除多模态供应商失败');
       }
     },
-    [mediaProviders.length, showToast],
+    [showToast],
   );
 
   const handleMoveMediaProviderPriority = useCallback(
@@ -623,6 +662,31 @@ export default function App() {
     setMobileChatOpen(false);
     setSettingsCategory('api');
     setActiveTab('settings');
+  }, []);
+
+  const handleCompleteOnboarding = useCallback(() => {
+    try {
+      localStorage.setItem(ONBOARDING_STORAGE_KEY, 'true');
+    } catch {
+      // ignore storage errors
+    }
+    setOnboardingOpen(false);
+  }, []);
+
+  const handleReopenOnboarding = useCallback(() => {
+    setOnboardingOpen(true);
+  }, []);
+
+  const handleLaunchCharacterCreator = useCallback((tab: CreatorTab) => {
+    try {
+      localStorage.setItem(ONBOARDING_STORAGE_KEY, 'true');
+    } catch {
+      // ignore storage errors
+    }
+    setOnboardingOpen(false);
+    setMobileChatOpen(false);
+    setPendingCreatorTab(tab);
+    setActiveTab('characters');
   }, []);
 
   const handleExportBackup = useCallback(() => {
@@ -683,9 +747,13 @@ export default function App() {
                 sessions={sessions}
                 characters={characters}
                 activeSessionId={activeSession?.id ?? null}
+                hasProviders={providers.length > 0}
+                hasCharacters={characters.length > 0}
                 onSelectSession={(id) => void handleSelectSession(id)}
                 onDeleteSession={handleDeleteSession}
                 onNewChatClick={() => setActiveTab('characters')}
+                onOpenOnboarding={handleReopenOnboarding}
+                onOpenApiSettings={handleOpenApiSettings}
               />
             </div>
 
@@ -725,18 +793,31 @@ export default function App() {
                   <CharacterDetailDrawer
                     open={detailOpen}
                     character={activeCharacter}
+                    session={activeSession}
                     providers={providers}
                     onClose={() => setDetailOpen(false)}
                     onOpenSettings={() => {
                       setDetailOpen(false);
                       handleOpenApiSettings();
                     }}
+                    onUpdateSessionPersona={handleUpdateSessionPersona}
+                    onCharacterUpdated={(updated) => {
+                      setCharacters((prev) =>
+                        prev.map((c) => (c.id === updated.id ? updated : c)),
+                      );
+                      showToast('已更新该角色的低档模型强化指令');
+                    }}
                   />
                 </>
               ) : (
-                <div className="flex flex-1 items-center justify-center text-sm text-slate-400">
-                  选择一个角色开始对话
-                </div>
+                <WelcomeGuidePanel
+                  providers={providers}
+                  characters={characters}
+                  onOpenOnboarding={handleReopenOnboarding}
+                  onOpenApiSettings={handleOpenApiSettings}
+                  onLaunchCharacterCreator={handleLaunchCharacterCreator}
+                  onStartChat={handleStartChat}
+                />
               )}
             </div>
           </>
@@ -745,6 +826,8 @@ export default function App() {
         {activeTab === 'characters' && (
           <CharactersView
             characters={characters}
+            pendingCreatorTab={pendingCreatorTab}
+            onClearPendingCreatorTab={() => setPendingCreatorTab(null)}
             onStartChat={handleStartChat}
             onSaveCharacter={handleSaveCharacter}
             onDeleteCharacter={handleDeleteCharacter}
@@ -776,10 +859,22 @@ export default function App() {
             onDeleteMediaProvider={handleDeleteMediaProvider}
             onMoveMediaProviderPriority={handleMoveMediaProviderPriority}
             onExportBackup={handleExportBackup}
+            onOpenOnboarding={handleReopenOnboarding}
             onShowToast={showToast}
           />
         )}
       </div>
+
+      <OnboardingGuide
+        open={onboardingOpen}
+        providers={providers}
+        characters={characters}
+        onSaveProvider={handleSaveProvider}
+        onLaunchCharacterCreator={handleLaunchCharacterCreator}
+        onOpenApiSettings={handleOpenApiSettings}
+        onStartChatWithCharacter={handleStartChat}
+        onComplete={handleCompleteOnboarding}
+      />
 
       {/* Mobile Bottom Navigation Bar */}
       {!hideMobileBottomBar && (

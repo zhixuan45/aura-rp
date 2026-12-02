@@ -85,10 +85,13 @@ export interface CharacterCard {
   avatar: string;
   tagline: string;
   systemPrompt: string;
+  lowTierPrompt?: string;
   firstMessage: string;
   appearanceTags: string[];
   worldInfoIds: string[];
   referenceImages: string[];
+  userPersonaName?: string;
+  userPersona?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -126,7 +129,15 @@ export interface Session {
   pinned: boolean;
   unreadCount: number;
   lastMessagePreview: string;
+  userPersonaName?: string;
+  userPersona?: string;
   updatedAt: number;
+}
+
+export interface ModelRateLimitConfig {
+  rpmLimit: number;
+  tpmLimit: number;
+  rpdLimit: number;
 }
 
 export interface ProviderConfig {
@@ -138,6 +149,8 @@ export interface ProviderConfig {
   models: string[];
   rpmLimit: number;
   tpmLimit: number;
+  rpdLimit?: number;
+  modelRateLimits?: Record<string, ModelRateLimitConfig>;
   safetyBlockNone: boolean;
   priority: number;
   enabled: boolean;
@@ -176,9 +189,12 @@ export interface CharacterDraftSnapshot {
   name: string;
   tagline: string;
   systemPrompt: string;
+  lowTierPrompt?: string;
   firstMessage: string;
   appearanceTags: string[];
   worldInfo: WorldInfoDraft[];
+  userPersonaName?: string;
+  userPersona?: string;
 }
 
 export interface CharacterDraftRequest {
@@ -187,8 +203,16 @@ export interface CharacterDraftRequest {
   styleHint?: string | null;
   generateWorldInfo: boolean;
   generateAppearanceTags: boolean;
+  generateUserPersona?: boolean;
+  generateLowTierPrompt?: boolean;
   refineInstruction?: string | null;
   currentDraft?: CharacterDraftSnapshot | null;
+}
+
+export interface UserPersonaDraftResult {
+  userPersonaName: string;
+  userPersona: string;
+  modelUsed?: string | null;
 }
 
 export interface CharacterDraftResult {
@@ -332,4 +356,41 @@ export interface ConsistencyPreviewResult {
   compiledSystemExcerpt: string;
   sampleNormalizedOutput: string;
   report: ConsistencyReport;
+}
+
+export type ModelTier = 'high' | 'low';
+
+export interface TierModelRef {
+  providerId: string;
+  modelId: string;
+}
+
+export interface TaskTierPolicy {
+  dailyChat: ModelTier;
+  characterDesign: ModelTier;
+  promptTuning: ModelTier;
+  shortTermMemory: ModelTier;
+  longTermMemory: ModelTier;
+}
+
+export interface ModelTierRoutingConfig {
+  enabled: boolean;
+  highTier: TierModelRef[];
+  lowTier: TierModelRef[];
+  fallbackLowToHigh: boolean;
+  fallbackHighToLow: boolean;
+  taskPolicy: TaskTierPolicy;
+}
+
+export interface AutoTuneModelRequest {
+  providerId: string;
+  modelId: string;
+  feedback: string;
+  sampleExchanges?: string[];
+}
+
+export interface AutoTuneModelResult {
+  profile: ModelTuningProfile;
+  rationale: string;
+  highTierModelUsed?: string | null;
 }

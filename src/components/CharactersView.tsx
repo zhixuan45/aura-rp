@@ -7,13 +7,15 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { CharacterCard } from '../types/models';
 import { Avatar } from './Avatar';
 import { CharacterCreatorModal, type CreatorTab } from './CharacterCreatorModal';
 
 interface CharactersViewProps {
   characters: CharacterCard[];
+  pendingCreatorTab?: CreatorTab | null;
+  onClearPendingCreatorTab?: () => void;
   onStartChat: (characterId: string) => Promise<void>;
   onSaveCharacter: (card: CharacterCard) => Promise<CharacterCard>;
   onDeleteCharacter: (characterId: string) => Promise<void>;
@@ -22,6 +24,8 @@ interface CharactersViewProps {
 
 export function CharactersView({
   characters,
+  pendingCreatorTab = null,
+  onClearPendingCreatorTab,
   onStartChat,
   onSaveCharacter,
   onDeleteCharacter,
@@ -36,6 +40,14 @@ export function CharactersView({
     setCreatorTab(tab);
     setCreatorOpen(true);
   };
+
+  useEffect(() => {
+    if (!pendingCreatorTab) return;
+    setEditingCharacter(null);
+    setCreatorTab(pendingCreatorTab);
+    setCreatorOpen(true);
+    onClearPendingCreatorTab?.();
+  }, [pendingCreatorTab, onClearPendingCreatorTab]);
 
   return (
     <div className="ml-scroll flex-1 overflow-y-auto bg-[#F7F8FA] dark:bg-[#0f1419]">
@@ -71,8 +83,47 @@ export function CharactersView({
           </div>
         </div>
 
-        {/* Character Cards Grid */}
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+        {/* Character Cards Grid or Empty Guidance */}
+        {characters.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-[#E5E7EB] bg-white p-8 text-center dark:border-[#27323f] dark:bg-[#161d24]">
+            <div className="bg-accent-soft text-accent mx-auto flex h-12 w-12 items-center justify-center rounded-2xl">
+              <Sparkles className="h-6 w-6" />
+            </div>
+            <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
+              还没有任何角色卡
+            </h2>
+            <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              你可以直接粘贴设定文档让 AI 智能体生成完整角色卡，导入现有的 SillyTavern V2 角色卡，或手动新建一位专属角色。
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => openCreator('agent')}
+                className="bg-accent inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium text-white"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>AI 文档智能造卡</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openCreator('import')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-4 py-2 text-xs font-medium text-slate-700 hover:border-teal-500/40 dark:border-[#27323f] dark:bg-[#1f2933] dark:text-slate-200"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>导入 ST 角色卡</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openCreator('manual')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-4 py-2 text-xs font-medium text-slate-700 hover:border-teal-500/40 dark:border-[#27323f] dark:bg-[#1f2933] dark:text-slate-200"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                <span>手动新建角色</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
           {characters.map((char) => (
             <div
               key={char.id}
@@ -169,6 +220,7 @@ export function CharactersView({
             <span className="text-xs font-medium">用设定文档生成新角色</span>
           </button>
         </div>
+        )}
       </div>
 
       <CharacterCreatorModal

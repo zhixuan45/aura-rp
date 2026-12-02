@@ -43,6 +43,8 @@ struct LlmCharacterDraftPayload {
     tagline: String,
     #[serde(default, alias = "system_prompt")]
     system_prompt: String,
+    #[serde(default, alias = "low_tier_prompt")]
+    low_tier_prompt: String,
     #[serde(default, alias = "first_message", alias = "first_mes")]
     first_message: String,
     #[serde(
@@ -53,6 +55,19 @@ struct LlmCharacterDraftPayload {
     appearance_tags: Vec<String>,
     #[serde(default, alias = "world_info")]
     world_info: Vec<LlmWorldInfoItem>,
+    #[serde(default, alias = "user_persona_name")]
+    user_persona_name: String,
+    #[serde(default, alias = "user_persona")]
+    user_persona: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmUserPersonaPayload {
+    #[serde(default, alias = "user_persona_name", alias = "name")]
+    user_persona_name: String,
+    #[serde(default, alias = "user_persona", alias = "description")]
+    user_persona: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,11 +89,14 @@ pub fn build_character_agent_prompt(req: &CharacterDraftRequest) -> ChatRequest 
   "name": "角色名称",
   "tagline": "一句话角色定位或头衔（不超过28字）",
   "systemPrompt": "完整、生动、可直接用于角色扮演的系统提示词，包含性格、说话语气、行为准则与背景",
+  "lowTierPrompt": "专门面向低档/轻量日常聊天模型提炼的精简执行铁律：包含3~5条核心性格与语气约束、2~3组标准对话示范以及防OOC/防抢用户台词禁区（180~350字；若选项禁用则返回空字符串）",
   "firstMessage": "富有代入感的角色开场白，包含动作描写与对话",
   "appearanceTags": ["英文或中英生图视觉标签1", "标签2"],
   "worldInfo": [
     { "title": "词条标题", "keywords": ["触发词1", "触发词2"], "content": "世界观补充设定" }
-  ]
+  ],
+  "userPersonaName": "用户在故事中扮演的身份或称呼（如文档已提及主角/用户身份请直接提炼，未提及则构思契合该角色设定的称呼）",
+  "userPersona": "与该角色配套的用户人设描述（包含用户的身份背景、性格定位、与当前角色的关系及互动方式，100~220字）"
 }"#
     .to_string();
 
@@ -90,7 +108,7 @@ pub fn build_character_agent_prompt(req: &CharacterDraftRequest) -> ChatRequest 
         user_parts.push(format!("风格倾向：{}", style.trim()));
     }
     user_parts.push(format!(
-        "选项：提炼外观生图词={}，拆解世界书词条={}",
+        "选项：提炼外观生图词={}，拆解世界书词条={}，生成对应用户人设={}，编译低档模型强化指令={}",
         if req.generate_appearance_tags {
             "是（返回 3~8 个标签）"
         } else {
@@ -100,6 +118,16 @@ pub fn build_character_agent_prompt(req: &CharacterDraftRequest) -> ChatRequest 
             "是（按设定拆解关键世界观/地点/道具词条）"
         } else {
             "否（worldInfo 返回空数组 []）"
+        },
+        if req.generate_user_persona {
+            "是（必须提炼或构思对应的 userPersonaName 与 userPersona）"
+        } else {
+            "否（userPersonaName 与 userPersona 返回空字符串）"
+        },
+        if req.generate_low_tier_prompt {
+            "是（必须提炼 lowTierPrompt：3~5条核心性格与语气铁律 + 2~3组标准Few-Shot对话示范 + 防OOC/防替用户行动禁区，控制在180~350字）"
+        } else {
+            "否（lowTierPrompt 返回空字符串）"
         }
     ));
     if let Some(draft) = req.current_draft.as_ref() {
@@ -224,16 +252,45 @@ pub fn parse_character_agent_json_with_model(
         parsed.first_message.trim().to_string()
     };
 
+    let user_persona_name = if fallback_req.generate_user_persona {
+        if parsed.user_persona_name.trim().is_empty() {
+            "同行者".to_string()
+        } else {
+            parsed.user_persona_name.trim().to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    let user_persona = if fallback_req.generate_user_persona {
+        if parsed.user_persona.trim().is_empty() {
+            format!("与{name}处于同一世界观下的重要同行者，性格自然克制，擅长倾听与推进剧情互动。")
+        } else {
+            parsed.user_persona.trim().to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    let low_tier_prompt = if fallback_req.generate_low_tier_prompt {
+        parsed.low_tier_prompt.trim().to_string()
+    } else {
+        String::new()
+    };
+
     let card = CharacterCard {
         id: format!("char-{}", Uuid::new_v4()),
         name,
         avatar: String::new(),
         tagline,
         system_prompt,
+        low_tier_prompt,
         first_message,
         appearance_tags,
         reference_images: Vec::new(),
         world_info_ids,
+        user_persona_name,
+        user_persona,
         created_at: now,
         updated_at: now,
     };
@@ -364,10 +421,21 @@ pub fn synthesize_character_from_document(req: &CharacterDraftRequest) -> Charac
         avatar: String::new(),
         tagline,
         system_prompt,
+        low_tier_prompt: String::new(),
         first_message,
         appearance_tags: appearance_tags.clone(),
         reference_images: Vec::new(),
         world_info_ids,
+        user_persona_name: if req.generate_user_persona {
+            "同行者".to_string()
+        } else {
+            String::new()
+        },
+        user_persona: if req.generate_user_persona {
+            format!("与{name}有着紧密交集的故事参与者，能够自然融入其所处世界观并展开深度对话。")
+        } else {
+            String::new()
+        },
         created_at: now,
         updated_at: now,
     };
@@ -403,7 +471,7 @@ pub fn synthesize_character_from_document(req: &CharacterDraftRequest) -> Charac
     }
 }
 
-fn strip_think_blocks(raw: &str) -> String {
+pub(crate) fn strip_think_blocks(raw: &str) -> String {
     let re = Regex::new(r"(?is)<(?:think|thought)>[\s\S]*?</(?:think|thought)>").ok();
     match re {
         Some(pattern) => pattern.replace_all(raw, "").into_owned(),
@@ -411,7 +479,7 @@ fn strip_think_blocks(raw: &str) -> String {
     }
 }
 
-fn extract_json_object(raw: &str) -> Option<&str> {
+pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     let unfenced = if let Some(rest) = trimmed.strip_prefix("```json") {
         rest.trim_end_matches("```").trim()
@@ -760,6 +828,67 @@ fn apply_refine_to_greeting(base: &str, refine: &str, name: &str) -> String {
     }
 }
 
+pub fn build_user_persona_prompt(
+    character_name: &str,
+    tagline: &str,
+    system_prompt_text: &str,
+    source_text: Option<&str>,
+) -> ChatRequest {
+    let system_prompt = r#"你是一名专业的 AI 角色扮演世界观与主角人设设计师。
+请根据给定的角色设定（以及可选的设定文档），为与该角色互动的用户（User）构思一个最契合、有代入感的「用户人设」。
+你必须严格只输出一个合法的 JSON 对象（不要输出 <think> 或多余解释文字），格式如下：
+{
+  "userPersonaName": "用户在故事中扮演的称呼或身份名（2~12字）",
+  "userPersona": "用户的详细人设描述：包含身份背景、性格特点、与当前角色的关系以及互动基调（100~220字）"
+}"#
+    .to_string();
+
+    let mut parts = vec![format!("目标角色名称：{}", character_name.trim())];
+    if !tagline.trim().is_empty() {
+        parts.push(format!("角色定位：{}", tagline.trim()));
+    }
+    if !system_prompt_text.trim().is_empty() {
+        parts.push(format!("角色系统提示词：\n{}", system_prompt_text.trim()));
+    }
+    if let Some(doc) = source_text.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("补充参考文档：\n{doc}"));
+    }
+
+    ChatRequest {
+        session_id: "user-persona-agent".to_string(),
+        system_prompt,
+        dynamic_context: None,
+        messages: vec![ChatMessage {
+            role: MessageRole::User,
+            content: parts.join("\n\n"),
+        }],
+        temperature: Some(0.6),
+        max_tokens: Some(1024),
+        cache_mode: CacheActivityMode::Cold,
+    }
+}
+
+pub fn parse_user_persona_json(raw: &str, character_name: &str) -> CoreResult<(String, String)> {
+    let stripped = strip_think_blocks(raw);
+    let cleaned = extract_json_object(&stripped)
+        .ok_or_else(|| CoreError::Serialization("未在模型响应中找到有效的 JSON 对象".into()))?;
+    let parsed: LlmUserPersonaPayload = serde_json::from_str(cleaned)?;
+    let name = if parsed.user_persona_name.trim().is_empty() {
+        "同行者".to_string()
+    } else {
+        parsed.user_persona_name.trim().to_string()
+    };
+    let persona = if parsed.user_persona.trim().is_empty() {
+        format!(
+            "与{}处于同一世界观下的重要同行者，性格自然克制，能够顺畅推进剧情与日常互动。",
+            character_name.trim()
+        )
+    } else {
+        parsed.user_persona.trim().to_string()
+    };
+    Ok((name, persona))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,6 +914,8 @@ mod tests {
             style_hint: Some("日系治愈".into()),
             generate_world_info: true,
             generate_appearance_tags: true,
+            generate_user_persona: true,
+            generate_low_tier_prompt: true,
             refine_instruction: None,
             current_draft: None,
         };
@@ -809,6 +940,8 @@ mod tests {
             style_hint: None,
             generate_world_info: false,
             generate_appearance_tags: false,
+            generate_user_persona: true,
+            generate_low_tier_prompt: true,
             refine_instruction: Some("语气更慵懒随性一点".into()),
             current_draft: None,
         };
@@ -828,6 +961,7 @@ mod tests {
   "name": "陆离",
   "tagline": "霓虹雨夜的义体侦探",
   "systemPrompt": "你是陆离，冷静犀利但重情义。",
+  "lowTierPrompt": "铁律：1.说话冷峻简短；2.绝不代写用户动作。",
   "firstMessage": "*他抖落风衣上的雨水。*「委托费带够了吗？」",
   "appearanceTags": ["black trench coat", "cybernetic visor", "rainy neon"],
   "worldInfo": [
@@ -845,6 +979,8 @@ mod tests {
             style_hint: Some("赛博朋克".into()),
             generate_world_info: true,
             generate_appearance_tags: true,
+            generate_user_persona: true,
+            generate_low_tier_prompt: true,
             refine_instruction: None,
             current_draft: None,
         };
@@ -890,14 +1026,19 @@ mod tests {
             style_hint: None,
             generate_world_info: true,
             generate_appearance_tags: true,
+            generate_user_persona: true,
+            generate_low_tier_prompt: true,
             refine_instruction: Some("保留冷色调".into()),
             current_draft: Some(mellowlight_core_types::CharacterDraftSnapshot {
                 name: "白露".into(),
                 tagline: "旧街学徒".into(),
                 system_prompt: "旧提示词".into(),
+                low_tier_prompt: "".into(),
                 first_message: "旧开场白".into(),
                 appearance_tags: vec!["amber eyes".into()],
                 world_info: vec![],
+                user_persona_name: "".into(),
+                user_persona: "".into(),
             }),
         };
 
