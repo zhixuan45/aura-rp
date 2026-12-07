@@ -225,6 +225,7 @@ pub fn parse_model_tuning_result(
     };
 
     let profile = ModelTuningProfile {
+        history_token_budget: base_profile.history_token_budget,
         model_key: base_profile.model_key.clone(),
         template_id: "high_tier_tuned".to_string(),
         custom_prompt,
@@ -258,6 +259,7 @@ mod tests {
 
     fn sample_base_profile() -> ModelTuningProfile {
         ModelTuningProfile {
+            history_token_budget: None,
             model_key: "p1::gemini-2.5-flash".into(),
             template_id: "balanced".into(),
             custom_prompt: String::new(),

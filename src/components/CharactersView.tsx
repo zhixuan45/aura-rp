@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   Image as ImageIcon,
   MessageCircle,
   Pencil,
@@ -8,24 +9,33 @@ import {
   Upload,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { CharacterCard } from '../types/models';
+import type { CharacterCard, WorldBook } from '../types/models';
 import { Avatar } from './Avatar';
 import { CharacterCreatorModal, type CreatorTab } from './CharacterCreatorModal';
 
 interface CharactersViewProps {
   characters: CharacterCard[];
+  worldBooks: WorldBook[];
   pendingCreatorTab?: CreatorTab | null;
   onClearPendingCreatorTab?: () => void;
+  pendingEditRequest?: { characterId: string; tab: CreatorTab } | null;
+  onClearPendingEditRequest?: () => void;
   onStartChat: (characterId: string) => Promise<void>;
-  onSaveCharacter: (card: CharacterCard) => Promise<CharacterCard>;
+  onSaveCharacter: (
+    card: CharacterCard,
+    worldBooks?: WorldBook[],
+  ) => Promise<CharacterCard>;
   onDeleteCharacter: (characterId: string) => Promise<void>;
   onOpenApiSettings?: () => void;
 }
 
 export function CharactersView({
   characters,
+  worldBooks,
   pendingCreatorTab = null,
   onClearPendingCreatorTab,
+  pendingEditRequest = null,
+  onClearPendingEditRequest,
   onStartChat,
   onSaveCharacter,
   onDeleteCharacter,
@@ -48,6 +58,19 @@ export function CharactersView({
     setCreatorOpen(true);
     onClearPendingCreatorTab?.();
   }, [pendingCreatorTab, onClearPendingCreatorTab]);
+
+  useEffect(() => {
+    if (!pendingEditRequest) return;
+    const target = characters.find(
+      (char) => char.id === pendingEditRequest.characterId,
+    );
+    if (target) {
+      setEditingCharacter(target);
+      setCreatorTab(pendingEditRequest.tab);
+      setCreatorOpen(true);
+    }
+    onClearPendingEditRequest?.();
+  }, [pendingEditRequest, characters, onClearPendingEditRequest]);
 
   return (
     <div className="ml-scroll flex-1 overflow-y-auto bg-[#F7F8FA] dark:bg-[#0f1419]">
@@ -137,7 +160,7 @@ export function CharactersView({
                       <h3 className="truncate text-[15px] font-semibold text-slate-900 dark:text-slate-100">
                         {char.name}
                       </h3>
-                      <div className="flex shrink-0 items-center gap-0.5 opacity-80 transition-opacity md:opacity-0 md:group-hover:opacity-100">
+                      <div className="flex shrink-0 items-center gap-0.5 opacity-80 transition-opacity focus-within:opacity-100 md:opacity-0 md:group-hover:opacity-100">
                         <button
                           type="button"
                           title="编辑角色"
@@ -176,6 +199,19 @@ export function CharactersView({
                     ))}
                   </div>
                 )}
+
+                {(() => {
+                  const linkedCount = (char.worldInfoIds ?? []).filter((id) =>
+                    worldBooks.some((b) => b.id === id),
+                  ).length;
+                  if (linkedCount === 0) return null;
+                  return (
+                    <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <BookOpen className="text-accent h-3 w-3 shrink-0" />
+                      <span>已关联世界书 {linkedCount} 本</span>
+                    </div>
+                  );
+                })()}
 
                 {char.referenceImages && char.referenceImages.length > 0 && (
                   <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-[#F7F8FA] px-2.5 py-1.5 dark:bg-[#1f2933]">
@@ -227,13 +263,15 @@ export function CharactersView({
         open={creatorOpen}
         initialTab={creatorTab}
         editingCharacter={editingCharacter}
+        characters={characters}
+        worldBooks={worldBooks}
         onClose={() => {
           setCreatorOpen(false);
           setEditingCharacter(null);
         }}
         onSaveCharacter={onSaveCharacter}
-        onSaveAndStartChat={async (card) => {
-          const saved = await onSaveCharacter(card);
+        onSaveAndStartChat={async (card, changedWorldBooks) => {
+          const saved = await onSaveCharacter(card, changedWorldBooks);
           await onStartChat(saved.id);
         }}
         onOpenApiSettings={onOpenApiSettings}

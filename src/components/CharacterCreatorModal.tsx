@@ -14,7 +14,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createAvatarSvg, SAMPLE_LORE_DOCUMENT } from '../data/demoData';
 import {
   generateCharacterFromDoc,
@@ -25,19 +25,35 @@ import {
 import type {
   CharacterCard,
   CharacterDraftResult,
+  WorldBook,
   WorldInfoDraft,
 } from '../types/models';
 import { Avatar } from './Avatar';
+import {
+  areWorldBooksEqual,
+  buildWorldBookFromDrafts,
+  cloneWorldBook,
+  createStableId,
+  WorldBookEditorSection,
+} from './WorldBookEditorSection';
 
-export type CreatorTab = 'agent' | 'manual' | 'import';
+export type CreatorTab = 'agent' | 'manual' | 'import' | 'worldbooks';
 
 interface CharacterCreatorModalProps {
   open: boolean;
   initialTab?: CreatorTab;
   editingCharacter?: CharacterCard | null;
+  characters: CharacterCard[];
+  worldBooks: WorldBook[];
   onClose: () => void;
-  onSaveCharacter: (card: CharacterCard) => Promise<CharacterCard>;
-  onSaveAndStartChat: (card: CharacterCard) => Promise<void>;
+  onSaveCharacter: (
+    card: CharacterCard,
+    worldBooks?: WorldBook[],
+  ) => Promise<CharacterCard>;
+  onSaveAndStartChat: (
+    card: CharacterCard,
+    worldBooks?: WorldBook[],
+  ) => Promise<void>;
   onOpenApiSettings?: () => void;
 }
 
@@ -47,6 +63,8 @@ export function CharacterCreatorModal({
   open,
   initialTab = 'agent',
   editingCharacter = null,
+  characters,
+  worldBooks,
   onClose,
   onSaveCharacter,
   onSaveAndStartChat,
@@ -66,7 +84,16 @@ export function CharacterCreatorModal({
   const [generating, setGenerating] = useState(false);
   const [generatingUserPersona, setGeneratingUserPersona] = useState(false);
   const [draftResult, setDraftResult] = useState<CharacterDraftResult | null>(null);
-  const [draftWorldInfo, setDraftWorldInfo] = useState<WorldInfoDraft[]>([]);
+
+  // WorldBooks draft state
+  const [linkedWorldBookIds, setLinkedWorldBookIds] = useState<string[]>([]);
+  const [draftWorldBooksById, setDraftWorldBooksById] = useState<
+    Record<string, WorldBook>
+  >({});
+  const [selectedWorldBookId, setSelectedWorldBookId] = useState<string | null>(null);
+  const [unlockedSharedBookIds, setUnlockedSharedBookIds] = useState<string[]>([]);
+  const [agentWorldBookId, setAgentWorldBookId] = useState<string | null>(null);
+  const [importedWorldBookIds, setImportedWorldBookIds] = useState<string[]>([]);
 
   // Shared editable card fields (used by Agent preview, Manual, and Import)
   const [name, setName] = useState('');
@@ -88,11 +115,44 @@ export function CharacterCreatorModal({
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const refImagesInputRef = useRef<HTMLInputElement | null>(null);
 
+  const persistedWorldBooksById = useMemo(() => {
+    const map = new Map<string, WorldBook>();
+    for (const book of worldBooks) {
+      map.set(book.id, book);
+    }
+    return map;
+  }, [worldBooks]);
+
+  const resetAll = () => {
+    setSourceText('');
+    setDocFileName(null);
+    setStyleHint(null);
+    setRefineInstruction('');
+    setDraftResult(null);
+    setLinkedWorldBookIds([]);
+    setDraftWorldBooksById({});
+    setSelectedWorldBookId(null);
+    setUnlockedSharedBookIds([]);
+    setAgentWorldBookId(null);
+    setImportedWorldBookIds([]);
+    setName('');
+    setTagline('');
+    setSystemPrompt('');
+    setLowTierPrompt('');
+    setFirstMessage('');
+    setAvatar('');
+    setReferenceImages([]);
+    setTagsText('');
+    setUserPersonaName('');
+    setUserPersona('');
+    setErrorMsg(null);
+  };
+
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
     if (editingCharacter) {
-      setTab('manual');
+      setTab(initialTab === 'worldbooks' ? 'worldbooks' : 'manual');
       setName(editingCharacter.name);
       setTagline(editingCharacter.tagline);
       setSystemPrompt(editingCharacter.systemPrompt);
@@ -104,18 +164,43 @@ export function CharacterCreatorModal({
       setUserPersonaName(editingCharacter.userPersonaName ?? '');
       setUserPersona(editingCharacter.userPersona ?? '');
       setDraftResult(null);
-      setDraftWorldInfo([]);
+
+      const initialLinked = Array.from(new Set(editingCharacter.worldInfoIds ?? []));
+      setLinkedWorldBookIds(initialLinked);
+      setDraftWorldBooksById({});
+      setUnlockedSharedBookIds([]);
+      setAgentWorldBookId(null);
+      setImportedWorldBookIds([]);
+      const firstExisting =
+        initialLinked.find((id) => worldBooks.some((b) => b.id === id)) ?? null;
+      setSelectedWorldBookId(firstExisting);
     } else {
       setTab(initialTab);
       resetAll();
     }
+    // Only re-initialize when opening or switching editingCharacter / initialTab
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialTab, editingCharacter]);
 
   if (!open) return null;
 
+  const handleCancel = () => {
+    resetAll();
+    onClose();
+  };
+
+  const agentWorldBook = agentWorldBookId
+    ? draftWorldBooksById[agentWorldBookId] ??
+      persistedWorldBooksById.get(agentWorldBookId) ??
+      null
+    : null;
+
+  const importedBooksPreview = importedWorldBookIds
+    .map((id) => draftWorldBooksById[id] ?? persistedWorldBooksById.get(id))
+    .filter((book): book is WorldBook => Boolean(book));
+
   const applyDraftToFields = (res: CharacterDraftResult) => {
     setDraftResult(res);
-    setDraftWorldInfo(res.worldInfo);
     setName(res.card.name);
     setTagline(res.card.tagline);
     setSystemPrompt(res.card.systemPrompt);
@@ -128,26 +213,37 @@ export function CharacterCreatorModal({
     setTagsText(res.card.appearanceTags.join(', '));
     setUserPersonaName(res.card.userPersonaName ?? '');
     setUserPersona(res.card.userPersona ?? '');
-  };
 
-  const resetAll = () => {
-    setSourceText('');
-    setDocFileName(null);
-    setStyleHint(null);
-    setRefineInstruction('');
-    setDraftResult(null);
-    setDraftWorldInfo([]);
-    setName('');
-    setTagline('');
-    setSystemPrompt('');
-    setLowTierPrompt('');
-    setFirstMessage('');
-    setAvatar('');
-    setReferenceImages([]);
-    setTagsText('');
-    setUserPersonaName('');
-    setUserPersona('');
-    setErrorMsg(null);
+    if (res.worldInfo.length > 0) {
+      const bookId = agentWorldBookId ?? createStableId('wb-ai');
+      const existingBook =
+        draftWorldBooksById[bookId] ?? persistedWorldBooksById.get(bookId);
+      const nextBook = buildWorldBookFromDrafts(
+        bookId,
+        res.card.name,
+        res.worldInfo,
+        existingBook,
+      );
+      setAgentWorldBookId(bookId);
+      setDraftWorldBooksById((prev) => ({
+        ...prev,
+        [bookId]: nextBook,
+      }));
+      setLinkedWorldBookIds((prev) =>
+        prev.includes(bookId) ? prev : [...prev, bookId],
+      );
+      setSelectedWorldBookId(bookId);
+    } else if (agentWorldBookId) {
+      const removedId = agentWorldBookId;
+      setAgentWorldBookId(null);
+      setLinkedWorldBookIds((prev) => prev.filter((id) => id !== removedId));
+      setDraftWorldBooksById((prev) => {
+        const next = { ...prev };
+        delete next[removedId];
+        return next;
+      });
+      setSelectedWorldBookId((prev) => (prev === removedId ? null : prev));
+    }
   };
 
   const handleLoadLoreFile = async (file: File) => {
@@ -173,6 +269,13 @@ export function CharacterCreatorModal({
         .split(/[,，、]/)
         .map((t) => t.trim())
         .filter(Boolean);
+      const currentDraftWorldInfo: WorldInfoDraft[] = (
+        agentWorldBook?.entries ?? []
+      ).map((entry) => ({
+        title: entry.title,
+        keywords: [...(entry.keys ?? [])],
+        content: entry.content,
+      }));
       const res = await generateCharacterFromDoc({
         sourceText,
         fileName: docFileName,
@@ -191,7 +294,7 @@ export function CharacterCreatorModal({
                 lowTierPrompt: lowTierPrompt.trim(),
                 firstMessage: firstMessage.trim(),
                 appearanceTags: currentTags,
-                worldInfo: draftWorldInfo,
+                worldInfo: currentDraftWorldInfo,
                 userPersonaName: userPersonaName.trim(),
                 userPersona: userPersona.trim(),
               }
@@ -249,6 +352,44 @@ export function CharacterCreatorModal({
         });
       }
       setTagsText((parsed.appearanceTags ?? []).join(', '));
+
+      const parsedBooks = (parsed.worldBooks ?? []).map((book, idx) => {
+        const cloned = cloneWorldBook(book);
+        return {
+          ...cloned,
+          id: cloned.id || createStableId(`st-world-${idx}`),
+          title:
+            cloned.title?.trim() || `${parsed.name ?? '导入角色'} 的世界书`,
+        };
+      });
+
+      const prevImportedSet = new Set(importedWorldBookIds);
+      const nextImportedIds = parsedBooks.map((b) => b.id);
+
+      setDraftWorldBooksById((prev) => {
+        const next = { ...prev };
+        for (const oldId of prevImportedSet) {
+          delete next[oldId];
+        }
+        for (const book of parsedBooks) {
+          next[book.id] = book;
+        }
+        return next;
+      });
+      setLinkedWorldBookIds((prev) => {
+        const withoutOld = prev.filter((id) => !prevImportedSet.has(id));
+        const merged = [...withoutOld];
+        for (const id of nextImportedIds) {
+          if (!merged.includes(id)) merged.push(id);
+        }
+        return merged;
+      });
+      setImportedWorldBookIds(nextImportedIds);
+      if (nextImportedIds.length > 0) {
+        setSelectedWorldBookId(nextImportedIds[0]);
+      } else if (selectedWorldBookId && prevImportedSet.has(selectedWorldBookId)) {
+        setSelectedWorldBookId(null);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '解析 SillyTavern 角色卡失败');
     }
@@ -282,33 +423,119 @@ export function CharacterCreatorModal({
     }
   };
 
-  const buildCharacterCard = (): CharacterCard => {
+  const handleLinkExistingBook = (bookId: string) => {
+    setLinkedWorldBookIds((prev) =>
+      prev.includes(bookId) ? prev : [...prev, bookId],
+    );
+    setSelectedWorldBookId(bookId);
+  };
+
+  const handleCreateNewBook = () => {
+    const baseName = (name.trim() || editingCharacter?.name || '角色').trim();
+    const existingTitles = new Set(
+      [
+        ...worldBooks,
+        ...Object.values(draftWorldBooksById),
+      ].map((b) => b.title.trim()),
+    );
+    let candidateTitle = `${baseName} 的世界书`;
+    let suffix = 2;
+    while (existingTitles.has(candidateTitle)) {
+      candidateTitle = `${baseName} 的世界书 ${suffix}`;
+      suffix += 1;
+    }
+
+    const newBook: WorldBook = {
+      id: createStableId('wb'),
+      title: candidateTitle,
+      entries: [],
+    };
+    setDraftWorldBooksById((prev) => ({
+      ...prev,
+      [newBook.id]: newBook,
+    }));
+    setLinkedWorldBookIds((prev) => [...prev, newBook.id]);
+    setSelectedWorldBookId(newBook.id);
+  };
+
+  const handleUnlinkBook = (bookId: string) => {
+    const remainingIds = linkedWorldBookIds.filter((id) => id !== bookId);
+    setLinkedWorldBookIds(remainingIds);
+    setDraftWorldBooksById((prev) => {
+      if (!(bookId in prev)) return prev;
+      const next = { ...prev };
+      delete next[bookId];
+      return next;
+    });
+    setUnlockedSharedBookIds((prev) => prev.filter((id) => id !== bookId));
+    setImportedWorldBookIds((prev) => prev.filter((id) => id !== bookId));
+    if (agentWorldBookId === bookId) {
+      setAgentWorldBookId(null);
+    }
+    if (selectedWorldBookId === bookId) {
+      setSelectedWorldBookId(remainingIds[0] ?? null);
+    }
+  };
+
+  const handleUpdateDraftBook = (book: WorldBook) => {
+    setDraftWorldBooksById((prev) => ({
+      ...prev,
+      [book.id]: cloneWorldBook(book),
+    }));
+  };
+
+  const handleUnlockSharedBook = (bookId: string) => {
+    setUnlockedSharedBookIds((prev) =>
+      prev.includes(bookId) ? prev : [...prev, bookId],
+    );
+  };
+
+  const buildSavePayload = (): {
+    card: CharacterCard;
+    worldBooks?: WorldBook[];
+  } => {
     const now = Date.now();
     const trimmedName = name.trim() || '未命名角色';
     const tags = tagsText
       .split(/[,，、]/)
       .map((t) => t.trim())
       .filter(Boolean);
+
+    const finalWorldInfoIds = Array.from(new Set(linkedWorldBookIds));
+    const changedBooks: WorldBook[] = [];
+    for (const bookId of finalWorldInfoIds) {
+      const draftBook = draftWorldBooksById[bookId];
+      if (!draftBook) continue;
+      const persisted = persistedWorldBooksById.get(bookId);
+      if (!persisted || !areWorldBooksEqual(draftBook, persisted)) {
+        const cloned = cloneWorldBook(draftBook);
+        changedBooks.push({
+          ...cloned,
+          title: cloned.title.trim() || '未命名世界书',
+        });
+      }
+    }
+
     return {
-      id: editingCharacter?.id ?? `char-${now}`,
-      name: trimmedName,
-      avatar: avatar || createAvatarSvg(trimmedName, '#0d9488', '#10b981'),
-      tagline: tagline.trim() || '自定义 AI 角色',
-      systemPrompt:
-        systemPrompt.trim() || `你是 ${trimmedName}，请保持自然生动的对话风格。`,
-      lowTierPrompt: lowTierPrompt.trim(),
-      firstMessage:
-        firstMessage.trim() || `你好，我是 ${trimmedName}。很高兴能和你开启这段故事。`,
-      appearanceTags: tags,
-      worldInfoIds:
-        draftWorldInfo.length > 0
-          ? draftWorldInfo.map((_, idx) => `wi-${now}-${idx}`)
-          : editingCharacter?.worldInfoIds ?? [],
-      referenceImages,
-      userPersonaName: userPersonaName.trim(),
-      userPersona: userPersona.trim(),
-      createdAt: editingCharacter?.createdAt ?? now,
-      updatedAt: now,
+      card: {
+        id: editingCharacter?.id ?? `char-${now}`,
+        name: trimmedName,
+        avatar: avatar || createAvatarSvg(trimmedName, '#0d9488', '#10b981'),
+        tagline: tagline.trim() || '自定义 AI 角色',
+        systemPrompt:
+          systemPrompt.trim() || `你是 ${trimmedName}，请保持自然生动的对话风格。`,
+        lowTierPrompt: lowTierPrompt.trim(),
+        firstMessage:
+          firstMessage.trim() || `你好，我是 ${trimmedName}。很高兴能和你开启这段故事。`,
+        appearanceTags: tags,
+        worldInfoIds: finalWorldInfoIds,
+        referenceImages,
+        userPersonaName: userPersonaName.trim(),
+        userPersona: userPersona.trim(),
+        createdAt: editingCharacter?.createdAt ?? now,
+        updatedAt: now,
+      },
+      worldBooks: changedBooks.length > 0 ? changedBooks : undefined,
     };
   };
 
@@ -324,11 +551,11 @@ export function CharacterCreatorModal({
     setSaving(true);
     setErrorMsg(null);
     try {
-      const card = buildCharacterCard();
+      const { card, worldBooks: changedWorldBooks } = buildSavePayload();
       if (startChat) {
-        await onSaveAndStartChat(card);
+        await onSaveAndStartChat(card, changedWorldBooks);
       } else {
-        await onSaveCharacter(card);
+        await onSaveCharacter(card, changedWorldBooks);
       }
       resetAll();
       onClose();
@@ -339,60 +566,88 @@ export function CharacterCreatorModal({
     }
   };
 
+  const modalTabs: {
+    id: CreatorTab;
+    label: string;
+    icon: typeof Sparkles;
+    badge?: number;
+  }[] = editingCharacter
+    ? [
+        { id: 'manual', label: '基础设定', icon: FileText },
+        {
+          id: 'worldbooks',
+          label: '世界书',
+          icon: BookOpen,
+          badge: linkedWorldBookIds.length,
+        },
+        { id: 'agent', label: '智能体造卡', icon: Sparkles },
+        { id: 'import', label: '导入 ST 角色卡', icon: Upload },
+      ]
+    : [
+        { id: 'agent', label: '智能体造卡', icon: Sparkles },
+        { id: 'manual', label: '手动创建', icon: FileText },
+        { id: 'import', label: '导入 ST 角色卡', icon: Upload },
+        {
+          id: 'worldbooks',
+          label: '世界书',
+          icon: BookOpen,
+          badge: linkedWorldBookIds.length,
+        },
+      ];
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 backdrop-blur-xs md:items-center md:p-4"
-      onClick={onClose}
+      onClick={handleCancel}
     >
       <div
         onClick={(e) => e.stopPropagation()}
         className="pb-safe flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-t-3xl border border-[#E5E7EB] bg-white shadow-2xl md:rounded-2xl dark:border-[#27323f] dark:bg-[#161d24]"
       >
-        {/* Top Modal Header + 3 Tabs */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E7EB] px-4 py-3 md:px-6 dark:border-[#27323f]">
-          <div className="flex items-center gap-3">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+        {/* Top Modal Header + Tabs */}
+        <div className="space-y-2.5 border-b border-[#E5E7EB] px-4 py-3 md:px-6 dark:border-[#27323f]">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="min-w-0 truncate text-base font-semibold text-slate-900 dark:text-slate-100">
               {editingCharacter ? `编辑角色 · ${editingCharacter.name}` : '添加角色'}
             </h2>
-            <div className="inline-flex rounded-xl bg-[#F7F8FA] p-1 dark:bg-[#1f2933]">
-              {(
-                [
-                  { id: 'agent', label: '智能体造卡', icon: Sparkles },
-                  { id: 'manual', label: '手动创建', icon: FileText },
-                  { id: 'import', label: '导入 ST 角色卡', icon: Upload },
-                ] as const
-              ).map(({ id, label, icon: Icon }) => {
-                const active = tab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => {
-                      setTab(id);
-                      setErrorMsg(null);
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                      active
-                        ? 'bg-white text-slate-900 shadow-xs dark:bg-[#161d24] dark:text-slate-100'
-                        : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    <Icon className={`h-3.5 w-3.5 ${active ? 'text-accent' : ''}`} />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            <button
+              type="button"
+              onClick={handleCancel}
+              aria-label="关闭弹窗"
+              className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-white/10 dark:hover:text-slate-200"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭弹窗"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-white/10 dark:hover:text-slate-200"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex flex-wrap gap-1 rounded-xl bg-[#F7F8FA] p-1 dark:bg-[#1f2933]">
+            {modalTabs.map(({ id, label, icon: Icon, badge }) => {
+              const active = tab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setTab(id);
+                    setErrorMsg(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-[#161d24] dark:text-slate-100'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Icon className={`h-3.5 w-3.5 ${active ? 'text-accent' : ''}`} />
+                  <span>{label}</span>
+                  {badge !== undefined && badge > 0 && (
+                    <span className="rounded-full bg-teal-500/15 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-teal-700 dark:text-teal-300">
+                      {badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Error banner */}
@@ -735,38 +990,60 @@ export function CharacterCreatorModal({
                       compact
                     />
 
-                    {draftWorldInfo.length > 0 && (
+                    {agentWorldBook && agentWorldBook.entries.length > 0 && (
                       <div>
-                        <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                          <BookOpen className="h-3 w-3" />
-                          <span>拆解出的世界书词条 ({draftWorldInfo.length})</span>
+                        <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          <div className="flex items-center gap-1">
+                            <BookOpen className="h-3 w-3" />
+                            <span>
+                              {agentWorldBook.title} ({agentWorldBook.entries.length} 条词条)
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedWorldBookId(agentWorldBook.id);
+                              setTab('worldbooks');
+                            }}
+                            className="text-accent hover:underline"
+                          >
+                            前往世界书编辑
+                          </button>
                         </div>
                         <div className="space-y-1.5">
-                          {draftWorldInfo.map((wi, idx) => (
+                          {agentWorldBook.entries.map((entry) => (
                             <div
-                              key={`${wi.title}-${idx}`}
+                              key={entry.id}
                               className="rounded-xl border border-[#E5E7EB] bg-white p-2.5 text-[11px] dark:border-[#27323f] dark:bg-[#161d24]"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <span className="font-medium text-slate-800 dark:text-slate-200">
-                                  {wi.title}
+                                  {entry.title}
                                 </span>
                                 <button
                                   type="button"
                                   title="移除该世界书词条"
-                                  onClick={() =>
-                                    setDraftWorldInfo((prev) =>
-                                      prev.filter((_, i) => i !== idx),
-                                    )
-                                  }
+                                  onClick={() => {
+                                    const remaining = agentWorldBook.entries.filter(
+                                      (item) => item.id !== entry.id,
+                                    );
+                                    if (remaining.length === 0) {
+                                      handleUnlinkBook(agentWorldBook.id);
+                                    } else {
+                                      handleUpdateDraftBook({
+                                        ...agentWorldBook,
+                                        entries: remaining,
+                                      });
+                                    }
+                                  }}
                                   className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-rose-500 dark:hover:bg-white/10"
                                 >
                                   <X className="h-3 w-3" />
                                 </button>
                               </div>
-                              {wi.keywords.length > 0 && (
+                              {entry.keys.length > 0 && (
                                 <div className="mt-1 flex flex-wrap gap-1">
-                                  {wi.keywords.map((kw) => (
+                                  {entry.keys.map((kw) => (
                                     <span
                                       key={kw}
                                       className="rounded bg-[#F7F8FA] px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-[#1f2933] dark:text-slate-400"
@@ -777,7 +1054,7 @@ export function CharacterCreatorModal({
                                 </div>
                               )}
                               <p className="mt-1 line-clamp-2 text-slate-500 dark:text-slate-400">
-                                {wi.content}
+                                {entry.content}
                               </p>
                             </div>
                           ))}
@@ -1003,17 +1280,50 @@ export function CharacterCreatorModal({
                   <p className="line-clamp-3 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                     {systemPrompt}
                   </p>
+                  {importedBooksPreview.length > 0 && (
+                    <div className="rounded-xl border border-[#E5E7EB] bg-white p-3 dark:border-[#27323f] dark:bg-[#161d24]">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-100">
+                          <BookOpen className="text-accent h-3.5 w-3.5" />
+                          <span>已解析角色世界书（{importedBooksPreview.length} 本）</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedWorldBookId(importedBooksPreview[0]?.id ?? null);
+                            setTab('worldbooks');
+                          }}
+                          className="text-accent text-[11px] font-medium hover:underline"
+                        >
+                          查看 / 编辑世界书
+                        </button>
+                      </div>
+                      <div className="mt-2 space-y-1">
+                        {importedBooksPreview.map((book) => (
+                          <div
+                            key={book.id}
+                            className="flex items-center justify-between text-[11.5px] text-slate-600 dark:text-slate-300"
+                          >
+                            <span className="truncate font-medium">{book.title}</span>
+                            <span className="shrink-0 text-slate-400">
+                              {book.entries.length} 条词条
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   <UserPersonaEditorBlock
-                  userPersonaName={userPersonaName}
-                  userPersona={userPersona}
-                  onChangeName={setUserPersonaName}
-                  onChangePersona={setUserPersona}
-                  onAutoGenerate={() => void handleAutoGenerateUserPersona()}
-                  generating={generatingUserPersona}
-                  required={!editingCharacter}
-                />
+                    userPersonaName={userPersonaName}
+                    userPersona={userPersona}
+                    onChangeName={setUserPersonaName}
+                    onChangePersona={setUserPersona}
+                    onAutoGenerate={() => void handleAutoGenerateUserPersona()}
+                    generating={generatingUserPersona}
+                    required={!editingCharacter}
+                  />
 
-                <ReferenceImagesBlock
+                  <ReferenceImagesBlock
                     images={referenceImages}
                     onAddClick={() => refImagesInputRef.current?.click()}
                     onRemove={(idx) =>
@@ -1024,13 +1334,34 @@ export function CharacterCreatorModal({
               )}
             </div>
           )}
+
+          {tab === 'worldbooks' && (
+            <div className="mx-auto max-w-4xl">
+              <WorldBookEditorSection
+                characterName={name}
+                editingCharacterId={editingCharacter?.id ?? null}
+                allCharacters={characters}
+                persistedWorldBooks={worldBooks}
+                linkedWorldBookIds={linkedWorldBookIds}
+                draftWorldBooksById={draftWorldBooksById}
+                selectedWorldBookId={selectedWorldBookId}
+                unlockedSharedBookIds={unlockedSharedBookIds}
+                onSelectBook={setSelectedWorldBookId}
+                onLinkExistingBook={handleLinkExistingBook}
+                onCreateNewBook={handleCreateNewBook}
+                onUnlinkBook={handleUnlinkBook}
+                onUpdateBook={handleUpdateDraftBook}
+                onUnlockSharedBook={handleUnlockSharedBook}
+              />
+            </div>
+          )}
         </div>
 
         {/* Footer Actions */}
         <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[#E5E7EB] px-4 py-3 md:px-6 dark:border-[#27323f]">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCancel}
             className="rounded-xl px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10"
           >
             取消

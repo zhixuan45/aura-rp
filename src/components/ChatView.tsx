@@ -13,14 +13,13 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Smile,
   Sparkles,
   Trash2,
   User,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { effectiveModels } from '../services/tauriBridge';
 import type {
   CharacterCard,
@@ -30,8 +29,11 @@ import type {
   ProviderConfig,
   SendKeyMode,
   Session,
+  Sticker,
 } from '../types/models';
 import { Avatar } from './Avatar';
+import { MessageContentWithStickers } from './MessageContentWithStickers';
+import { StickerPickerPopover } from './StickerPickerPopover';
 
 interface ChatViewProps {
   session: Session;
@@ -44,6 +46,8 @@ interface ChatViewProps {
   detailOpen: boolean;
   sendKey?: SendKeyMode;
   slashShortcutEnabled?: boolean;
+  chatStickersEnabled: boolean;
+  stickerLibraryVersion: number;
   onBackMobile: () => void;
   onToggleDetail: () => void;
   onSendMessage: (content: string, tierOverride?: ModelTier) => Promise<void>;
@@ -55,6 +59,7 @@ interface ChatViewProps {
   onOpenPvComposer: () => void;
   onSwitchPrimaryProvider: (providerId: string, modelId?: string) => Promise<void>;
   onOpenGatewaySettings: () => void;
+  onOpenExperimentalSettings: () => void;
 }
 
 function formatMessageTime(ts: number): string {
@@ -80,6 +85,8 @@ export function ChatView({
   detailOpen,
   sendKey = 'enter',
   slashShortcutEnabled = true,
+  chatStickersEnabled,
+  stickerLibraryVersion,
   onBackMobile,
   onToggleDetail,
   onSendMessage,
@@ -91,18 +98,25 @@ export function ChatView({
   onOpenPvComposer,
   onSwitchPrimaryProvider,
   onOpenGatewaySettings,
+  onOpenExperimentalSettings,
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
   const [tierMode, setTierMode] = useState<'default' | 'high'>('default');
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [stickerPickerOpen, setStickerPickerOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [previewImage, setPreviewImage] = useState<MediaAttachment | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const selectionRef = useRef<{ start: number; end: number }>({
+    start: 0,
+    end: 0,
+  });
 
   const primaryProvider = useMemo(
     () =>
@@ -122,17 +136,69 @@ export function ChatView({
 
   useEffect(() => {
     setPlusMenuOpen(false);
+    setStickerPickerOpen(false);
     setModelPopoverOpen(false);
   }, [session.id]);
+
+  useEffect(() => {
+    if (!chatStickersEnabled) {
+      setStickerPickerOpen(false);
+    }
+  }, [chatStickersEnabled]);
+
+  const syncSelectionFromTextarea = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    selectionRef.current = {
+      start: el.selectionStart ?? draft.length,
+      end: el.selectionEnd ?? draft.length,
+    };
+  };
+
+  const handleInsertSticker = (sticker: Sticker) => {
+    if (!chatStickersEnabled) return;
+    const marker = `[[sticker:${sticker.id}]]`;
+    const el = textareaRef.current;
+    const rawStart = el?.selectionStart ?? selectionRef.current.start;
+    const rawEnd = el?.selectionEnd ?? selectionRef.current.end;
+    const start = Math.max(0, Math.min(rawStart, draft.length));
+    const end = Math.max(start, Math.min(rawEnd, draft.length));
+    const nextValue = `${draft.slice(0, start)}${marker}${draft.slice(end)}`;
+    const nextCaret = start + marker.length;
+
+    setDraft(nextValue);
+    selectionRef.current = { start: nextCaret, end: nextCaret };
+    setStickerPickerOpen(false);
+
+    requestAnimationFrame(() => {
+      const target = textareaRef.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCaret, nextCaret);
+      target.style.height = 'auto';
+      target.style.height = `${Math.min(target.scrollHeight, 128)}px`;
+    });
+  };
 
   const handleSend = async () => {
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
     setDraft('');
+    selectionRef.current = { start: 0, end: 0 };
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
-    await onSendMessage(trimmed, tierMode === 'high' ? 'high' : undefined);
+    try {
+      await onSendMessage(trimmed, tierMode === 'high' ? 'high' : undefined);
+    } catch {
+      setDraft(trimmed);
+      selectionRef.current = { start: trimmed.length, end: trimmed.length };
+      requestAnimationFrame(() => {
+        if (!textareaRef.current) return;
+        textareaRef.current.style.height = 'auto';
+        textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 128)}px`;
+      });
+    }
   };
 
   const handleTextChange = (value: string) => {
@@ -387,19 +453,34 @@ export function ChatView({
                         <textarea
                           rows={4}
                           value={editDraft}
-                          onChange={(e) => setEditDraft(e.target.value)}
+                          onChange={(e) => {
+                            setEditDraft(e.target.value);
+                            setEditError(null);
+                          }}
                           className={`w-full resize-y rounded-xl border p-2 text-sm leading-relaxed outline-none ${
                             isUser
                               ? 'border-white/30 bg-white/15 text-white placeholder:text-white/60'
                               : 'border-[#E5E7EB] bg-[#F7F8FA] text-slate-900 dark:border-[#27323f] dark:bg-[#1f2933] dark:text-slate-100'
                           }`}
                         />
+                        {editError && (
+                          <p
+                            className={`text-xs ${
+                              isUser
+                                ? 'rounded-lg bg-black/25 px-2 py-1 text-rose-100'
+                                : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {editError}
+                          </p>
+                        )}
                         <div className="flex justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
                               setEditingMsgId(null);
                               setEditDraft('');
+                              setEditError(null);
                             }}
                             className={`rounded-lg px-2.5 py-1 text-xs ${
                               isUser
@@ -414,10 +495,15 @@ export function ChatView({
                             disabled={savingEdit || !editDraft.trim()}
                             onClick={async () => {
                               setSavingEdit(true);
+                              setEditError(null);
                               try {
                                 await onEditMessage(msg.id, editDraft.trim());
                                 setEditingMsgId(null);
                                 setEditDraft('');
+                              } catch (err) {
+                                setEditError(
+                                  err instanceof Error ? err.message : '编辑消息失败',
+                                );
                               } finally {
                                 setSavingEdit(false);
                               }
@@ -434,11 +520,20 @@ export function ChatView({
                         </div>
                       </div>
                     ) : (
-                      <div className="ml-markdown">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                          {activeBranch.content}
-                        </ReactMarkdown>
-                      </div>
+                      <MessageContentWithStickers
+                        content={activeBranch.content}
+                        stickerDescriptions={activeBranch.stickerDescriptions}
+                        isUser={isUser}
+                        onPreviewSticker={(dataUrl, description) =>
+                          setPreviewImage({
+                            id: `sticker-preview-${msg.id}`,
+                            kind: 'illustration',
+                            urlOrHash: dataUrl,
+                            prompt: description,
+                            status: 'ready',
+                          })
+                        }
+                      />
                     )}
 
                     {/* Inline Scene Illustration Cards */}
@@ -551,6 +646,7 @@ export function ChatView({
                         onClick={() => {
                           setEditingMsgId(msg.id);
                           setEditDraft(activeBranch.content);
+                          setEditError(null);
                         }}
                         title="编辑消息"
                         className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] text-slate-400 opacity-85 transition-opacity hover:bg-black/5 hover:text-slate-700 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100 dark:hover:bg-white/5 dark:hover:text-slate-200"
@@ -745,11 +841,22 @@ export function ChatView({
           </div>
         )}
 
+        {/* Sticker Picker Popover */}
+        <StickerPickerPopover
+          open={stickerPickerOpen && chatStickersEnabled}
+          enabled={chatStickersEnabled}
+          libraryVersion={stickerLibraryVersion}
+          onClose={() => setStickerPickerOpen(false)}
+          onSelectSticker={handleInsertSticker}
+          onOpenExperimentalSettings={onOpenExperimentalSettings}
+        />
+
         <div className="mx-auto flex max-w-3xl items-end gap-2">
           <button
             type="button"
             onClick={() => {
               setPlusMenuOpen((v) => !v);
+              setStickerPickerOpen(false);
               setModelPopoverOpen(false);
             }}
             aria-label="更多操作"
@@ -762,12 +869,47 @@ export function ChatView({
             <Plus className={`h-5 w-5 transition-transform ${plusMenuOpen ? 'rotate-45' : ''}`} />
           </button>
 
+          <button
+            type="button"
+            disabled={!chatStickersEnabled}
+            onClick={() => {
+              if (!chatStickersEnabled) return;
+              syncSelectionFromTextarea();
+              setStickerPickerOpen((v) => !v);
+              setPlusMenuOpen(false);
+              setModelPopoverOpen(false);
+            }}
+            aria-label="插入聊天表情包"
+            title={
+              chatStickersEnabled
+                ? '插入聊天表情包'
+                : '聊天表情包已关闭（可在 设置 → 实验性功能 开启）'
+            }
+            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+              stickerPickerOpen && chatStickersEnabled
+                ? 'bg-accent text-white'
+                : 'bg-[#F7F8FA] text-slate-600 hover:bg-slate-200/70 dark:bg-[#1f2933] dark:text-slate-300 dark:hover:bg-white/10'
+            }`}
+          >
+            <Smile className="h-5 w-5" />
+          </button>
+
           <div className="flex min-h-[40px] flex-1 items-center rounded-2xl border border-[#E5E7EB] bg-[#F7F8FA] px-3.5 py-2 focus-within:border-teal-500/60 focus-within:bg-white dark:border-[#27323f] dark:bg-[#1f2933] dark:focus-within:bg-[#161d24]">
             <textarea
               ref={textareaRef}
               rows={1}
               value={draft}
-              onChange={(e) => handleTextChange(e.target.value)}
+              onChange={(e) => {
+                handleTextChange(e.target.value);
+                selectionRef.current = {
+                  start: e.target.selectionStart ?? e.target.value.length,
+                  end: e.target.selectionEnd ?? e.target.value.length,
+                };
+              }}
+              onSelect={syncSelectionFromTextarea}
+              onClick={syncSelectionFromTextarea}
+              onKeyUp={syncSelectionFromTextarea}
+              onBlur={syncSelectionFromTextarea}
               onKeyDown={(e) => {
                 const shouldSend =
                   sendKey === 'ctrlEnter'

@@ -1,5 +1,6 @@
 pub mod assembler;
 pub mod character_agent;
+pub mod inline_stickers;
 pub mod memory;
 pub mod prompt_tuner;
 pub mod st_v2;
@@ -21,5 +22,9 @@ pub use prompt_tuner::{
     build_low_tier_guide_prompt, build_model_tuning_prompt, parse_low_tier_guide_result,
     parse_model_tuning_result,
 };
-pub use st_v2::{parse_st_v2_json, parse_st_v2_png, parse_st_v2_with_world_info};
+pub use st_v2::{
+    parse_st_v2_json, parse_st_v2_png, parse_st_v2_png_with_world_book,
+    parse_st_v2_with_world_book, parse_st_v2_with_world_info, world_info_entries_from_book,
+    ParsedStV2Card,
+};
 pub use world_info::{WorldInfoEntry, WorldInfoMatcher};

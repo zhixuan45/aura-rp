@@ -109,6 +109,7 @@ pub fn resolve_model_tuning(
     let family = detect_model_family(config);
     let cal = calibration_for_family(workflow, family);
     ModelTuningProfile {
+        history_token_budget: None,
         model_key: model_tuning_key(&config.id, &config.model),
         template_id: "balanced".to_string(),
         custom_prompt: String::new(),
@@ -696,6 +697,7 @@ mod tests {
     fn per_model_override_custom_prompt_and_strip_think_override_family_defaults() {
         let mut wf = ConsistencyWorkflowConfig::default();
         wf.model_overrides.push(ModelTuningProfile {
+            history_token_budget: None,
             model_key: model_tuning_key("ds", "deepseek-chat"),
             template_id: "literary".into(),
             custom_prompt: "多使用细腻的雨夜光影描写，保持温柔克制。".into(),

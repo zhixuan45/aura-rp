@@ -23,6 +23,7 @@ import type {
   MemoryEntry,
   MemoryTier,
   Message,
+  MessageBranch,
   ModelFamily,
   ModelTier,
   ModelTierRoutingConfig,
@@ -31,8 +32,16 @@ import type {
   ProviderTestResult,
   Session,
   VaultStatus,
+  WorldBook,
+  WorldBookEntry,
   WorldInfoDraft,
 } from '../types/models';
+import {
+  getStickerSettings,
+  listStickers,
+  renderStickerSemanticText,
+  snapshotStickerDescriptions,
+} from './stickers';
 
 declare global {
   interface Window {
@@ -46,12 +55,29 @@ export function isTauriRuntime(): boolean {
 
 // In-memory store used when previewed outside Tauri (starts clean without seeded data)
 const demoCharacters: CharacterCard[] = [];
+const demoWorldBooks = new Map<string, WorldBook>();
 const demoSessions: Session[] = [];
 const demoMessages: Record<string, Message[]> = {};
 const demoProviders: ProviderConfig[] = [];
 const demoApiKeys: Record<string, string> = {};
 const demoMediaProviders: MediaProviderConfig[] = [];
 const demoMediaApiKeys: Record<string, string> = {};
+
+async function resolveDemoStickerSnapshot(
+  content: string,
+  previous?: Pick<MessageBranch, 'content' | 'stickerDescriptions'>,
+): Promise<Record<string, string>> {
+  const [settings, catalog] = await Promise.all([
+    getStickerSettings(),
+    listStickers(),
+  ]);
+  return snapshotStickerDescriptions(
+    content,
+    previous,
+    settings.chatStickersEnabled,
+    catalog,
+  );
+}
 
 function generateDemoReply(character: CharacterCard | undefined, userInput: string): string {
   const name = character?.name ?? '助手';
@@ -113,16 +139,29 @@ export async function listCharacters(): Promise<CharacterCard[]> {
   if (isTauriRuntime()) {
     return invoke<CharacterCard[]>('list_characters');
   }
-  return [...demoCharacters].sort((a, b) => b.updatedAt - a.updatedAt);
+  return structuredClone(demoCharacters).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export async function upsertCharacter(card: CharacterCard): Promise<CharacterCard> {
+export async function listWorldBooks(): Promise<WorldBook[]> {
   if (isTauriRuntime()) {
-    return invoke<CharacterCard>('upsert_character', { card });
+    return invoke<WorldBook[]>('list_world_books');
+  }
+  return Array.from(demoWorldBooks.values(), (book) => structuredClone(book));
+}
+
+export async function upsertCharacter(
+  card: CharacterCard,
+  worldBooks?: WorldBook[],
+): Promise<CharacterCard> {
+  if (isTauriRuntime()) {
+    return invoke<CharacterCard>(
+      'upsert_character',
+      worldBooks === undefined ? { card } : { card, worldBooks },
+    );
   }
   const now = Date.now();
   const next: CharacterCard = {
-    ...card,
+    ...structuredClone(card),
     id: card.id || `char-${now}`,
     avatar: card.avatar || createAvatarSvg(card.name || '角', '#0d9488', '#10b981'),
     referenceImages: card.referenceImages ?? [],
@@ -135,7 +174,10 @@ export async function upsertCharacter(card: CharacterCard): Promise<CharacterCar
   } else {
     demoCharacters.unshift(next);
   }
-  return next;
+  for (const book of worldBooks ?? []) {
+    demoWorldBooks.set(book.id, structuredClone(book));
+  }
+  return structuredClone(next);
 }
 
 export async function listSessions(): Promise<Session[]> {
@@ -261,6 +303,8 @@ export async function sendMessage(
     [...demoProviders]
       .filter((p) => p.enabled)
       .sort((a, b) => a.priority - b.priority)[0] ?? demoProviders[0];
+  const stickerDescriptions = await resolveDemoStickerSnapshot(content);
+  const modelContent = renderStickerSemanticText(content, stickerDescriptions);
 
   const userMsg: Message = {
     id: `msg-${now}-u`,
@@ -272,6 +316,7 @@ export async function sendMessage(
       {
         id: `br-${now}-u`,
         content,
+        stickerDescriptions,
         mediaAttachments: [],
         modelUsed: null,
         tokenUsage: null,
@@ -283,7 +328,7 @@ export async function sendMessage(
 
   await new Promise((resolve) => setTimeout(resolve, 360));
 
-  const replyText = generateDemoReply(character, content);
+  const replyText = generateDemoReply(character, modelContent);
   const altReplyText = `${character?.name ?? '角色'}放慢语速，换了个角度轻轻接过你的话：\n\n「如果是这样的话，不如我们先把眼前的线索拼起来，看看接下来会发生什么。」`;
   const replyNow = Date.now();
 
@@ -297,6 +342,7 @@ export async function sendMessage(
       {
         id: `br-${replyNow}-a1`,
         content: replyText,
+        stickerDescriptions: {},
         mediaAttachments: [],
         modelUsed: activeProvider?.name.split(' ')[0] ?? '本地预览',
         tokenUsage: { promptTokens: 420, completionTokens: 112 },
@@ -305,6 +351,7 @@ export async function sendMessage(
       {
         id: `br-${replyNow}-a2`,
         content: altReplyText,
+        stickerDescriptions: {},
         mediaAttachments: [],
         modelUsed: activeProvider?.name.split(' ')[0] ?? '本地预览',
         tokenUsage: { promptTokens: 420, completionTokens: 86 },
@@ -354,7 +401,13 @@ export async function editMessage(
       const idx = Math.max(0, Math.min(target.activeBranch, target.branches.length - 1));
       const branch = target.branches[idx];
       if (branch) {
-        target.branches[idx] = { ...branch, content };
+        const stickerDescriptions = await resolveDemoStickerSnapshot(content, branch);
+        renderStickerSemanticText(content, stickerDescriptions);
+        target.branches[idx] = {
+          ...branch,
+          content,
+          stickerDescriptions,
+        };
       }
       if (list[list.length - 1]?.id === messageId) {
         const sess = demoSessions.find((s) => s.id === sid);
@@ -400,8 +453,13 @@ export async function regenerateMessage(
   const prevUserMsg = [...list.slice(0, targetIdx)]
     .reverse()
     .find((m) => m.role === 'user');
-  const prevUserText =
-    prevUserMsg?.branches[prevUserMsg.activeBranch]?.content ?? '继续当前剧情';
+  const previousUserBranch = prevUserMsg?.branches[prevUserMsg.activeBranch];
+  const prevUserText = previousUserBranch
+    ? renderStickerSemanticText(
+        previousUserBranch.content,
+        previousUserBranch.stickerDescriptions ?? {},
+      )
+    : '继续当前剧情';
 
   const variantNum = target.branches.length + 1;
   const variants = [
@@ -412,11 +470,14 @@ export async function regenerateMessage(
   const newContent =
     variants[(variantNum - 2) % variants.length] ??
     generateDemoReply(character, prevUserText);
+  const stickerDescriptions = await resolveDemoStickerSnapshot(newContent);
+  renderStickerSemanticText(newContent, stickerDescriptions);
 
   const now = Date.now();
-  const newBranch = {
+  const newBranch: MessageBranch = {
     id: `br-${now}-regen-${variantNum}`,
     content: newContent,
+    stickerDescriptions,
     mediaAttachments: [],
     modelUsed: activeProvider?.name.split(' ')[0] ?? '本地预览',
     tokenUsage: { promptTokens: 440, completionTokens: 98 },
@@ -1702,6 +1763,7 @@ export async function autoTuneLowTierModel(
   const profile = {
     modelKey,
     templateId: 'high_tier_tuned',
+    historyTokenBudget: existing?.historyTokenBudget,
     customPrompt: [
       `针对问题「${feedback.slice(0, 48)}」的定向修正：`,
       needsConcise
@@ -1974,7 +2036,9 @@ export async function subscribeChatEvents(
 /**
  * Parses a SillyTavern V2 JSON file or PNG file containing a `tEXt` chunk with keyword `chara`.
  */
-export async function parseSillyTavernCardFile(file: File): Promise<Partial<CharacterCard>> {
+export async function parseSillyTavernCardFile(
+  file: File,
+): Promise<Partial<CharacterCard> & { worldBooks?: WorldBook[] }> {
   if (file.name.toLowerCase().endsWith('.json')) {
     const text = await file.text();
     return extractStFieldsFromJson(text);
@@ -2048,7 +2112,9 @@ function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-function extractStFieldsFromJson(rawJson: string): Partial<CharacterCard> {
+function extractStFieldsFromJson(
+  rawJson: string,
+): Partial<CharacterCard> & { worldBooks?: WorldBook[] } {
   const parsed = JSON.parse(rawJson) as Record<string, unknown>;
   const data = (parsed.data && typeof parsed.data === 'object'
     ? parsed.data
@@ -2066,6 +2132,60 @@ function extractStFieldsFromJson(rawJson: string): Partial<CharacterCard> {
     ? data.tags.filter((t): t is string => typeof t === 'string')
     : [];
 
+  const rawBook = (data.character_book ?? data.characterBook) as
+    | Record<string, unknown>
+    | undefined;
+  const rawEntries = Array.isArray(rawBook?.entries) ? rawBook.entries : [];
+  const bookId = `st-world-${crypto.getRandomValues(new Uint32Array(4)).join('-')}`;
+  const entries: WorldBookEntry[] = rawEntries.flatMap((value, index) => {
+    if (!value || typeof value !== 'object') return [];
+    const raw = value as Record<string, unknown>;
+    const extensions =
+      raw.extensions && typeof raw.extensions === 'object'
+        ? (raw.extensions as Record<string, unknown>)
+        : {};
+    const stringList = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value.filter((item): item is string => typeof item === 'string')
+        : typeof value === 'string'
+          ? [value]
+          : [];
+    const alwaysActive = (raw.constant ?? extensions.constant) === true;
+    const regex = raw.use_regex ?? raw.useRegex ?? extensions.use_regex ?? extensions.useRegex;
+    const caseSensitive = raw.case_sensitive ?? extensions.case_sensitive;
+    const keys = alwaysActive ? [String.raw`/[\s\S]*/`] : stringList(raw.keys);
+    const content = typeof raw.content === 'string' ? raw.content : '';
+    return [{
+      id: `${bookId}-entry-${index}`,
+      title:
+        (typeof raw.comment === 'string' && raw.comment) ||
+        (typeof raw.name === 'string' && raw.name) ||
+        `词条 ${index + 1}`,
+      keys,
+      content,
+      enabled: raw.enabled !== false,
+      secondaryKeys: alwaysActive || raw.selective === false
+        ? [] : stringList(raw.secondary_keys ?? raw.secondaryKeys),
+      useRegex: alwaysActive || regex === true,
+      priority:
+        typeof raw.priority === 'number'
+          ? raw.priority
+          : typeof raw.insertion_order === 'number'
+            ? raw.insertion_order
+            : undefined,
+      caseSensitive: typeof caseSensitive === 'boolean' ? caseSensitive : undefined,
+    }];
+  });
+  const importedWorldBooks: WorldBook[] =
+    rawBook
+      ? [{
+          id: bookId,
+          title:
+            (typeof rawBook.name === 'string' && rawBook.name) || `${name} 的世界书`,
+          entries,
+        }]
+      : [];
+
   return {
     name,
     tagline:
@@ -2074,6 +2194,8 @@ function extractStFieldsFromJson(rawJson: string): Partial<CharacterCard> {
     systemPrompt,
     firstMessage,
     appearanceTags: tags.slice(0, 6),
+    worldInfoIds: importedWorldBooks.map((book) => book.id),
+    worldBooks: importedWorldBooks,
   };
 }
 

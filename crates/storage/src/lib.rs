@@ -1,5 +1,6 @@
 pub mod db;
 pub mod secrets;
+pub mod stickers;
 pub mod vault;
 
 pub use db::Database;

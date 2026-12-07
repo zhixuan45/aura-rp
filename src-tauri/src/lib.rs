@@ -1,6 +1,7 @@
 mod commands;
 mod lan_sync;
 mod state;
+mod stickers;
 
 use state::AppState;
 use tauri::Manager;
@@ -34,6 +35,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_platform_info,
             commands::list_characters,
+            commands::list_world_books,
             commands::upsert_character,
             commands::list_sessions,
             commands::create_session,
@@ -82,6 +84,12 @@ pub fn run() {
             commands::respond_lan_pair,
             commands::unpair_lan_device,
             commands::sync_with_lan_peer,
+            stickers::get_sticker_settings,
+            stickers::set_sticker_settings,
+            stickers::classify_sticker,
+            stickers::confirm_sticker,
+            stickers::list_stickers,
+            stickers::get_sticker_image,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mellowlight tauri application");

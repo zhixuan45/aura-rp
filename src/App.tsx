@@ -26,6 +26,7 @@ import {
   listMessages,
   listProviders,
   listSessions,
+  listWorldBooks,
   regenerateMessage,
   sendMessage,
   setLanSyncConfig,
@@ -37,6 +38,7 @@ import {
   upsertMediaProvider,
   upsertProvider,
 } from './services/tauriBridge';
+import { getStickerSettings, setStickerSettings } from './services/stickers';
 import type {
   AppSettings,
   CharacterCard,
@@ -47,7 +49,9 @@ import type {
   PlatformInfo,
   ProviderConfig,
   Session,
+  StickerSettings,
   ThemeMode,
+  WorldBook,
 } from './types/models';
 import { getLocalizedAppName } from './utils/appBrand';
 
@@ -90,11 +94,16 @@ export default function App() {
 
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
   const [characters, setCharacters] = useState<CharacterCard[]>([]);
+  const [worldBooks, setWorldBooks] = useState<WorldBook[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messagesBySession, setMessagesBySession] = useState<Record<string, Message[]>>({});
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [mediaProviders, setMediaProviders] = useState<MediaProviderConfig[]>([]);
+  const [stickerSettings, setStickerSettingsState] = useState<StickerSettings>({
+    chatStickersEnabled: false,
+  });
+  const [stickerLibraryVersion, setStickerLibraryVersion] = useState(0);
 
   const [sending, setSending] = useState(false);
   const [illustratingMsgId, setIllustratingMsgId] = useState<string | null>(null);
@@ -103,6 +112,10 @@ export default function App() {
   const [bootstrapped, setBootstrapped] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [pendingCreatorTab, setPendingCreatorTab] = useState<CreatorTab | null>(null);
+  const [pendingEditCharacterRequest, setPendingEditCharacterRequest] = useState<{
+    characterId: string;
+    tab: CreatorTab;
+  } | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -168,20 +181,32 @@ export default function App() {
     let mounted = true;
     (async () => {
       try {
-        const [plat, chars, sessList, provList, mediaProvList] = await Promise.all([
+        const [
+          plat,
+          chars,
+          books,
+          sessList,
+          provList,
+          mediaProvList,
+          loadedStickerSettings,
+        ] = await Promise.all([
           getPlatformInfo(),
           listCharacters(),
+          listWorldBooks(),
           listSessions(),
           listProviders(),
           listMediaProviders(),
+          getStickerSettings(),
         ]);
         if (!mounted) return;
 
         setPlatform(plat);
         setCharacters(chars);
+        setWorldBooks(books);
         setSessions(sessList);
         setProviders(provList);
         setMediaProviders(mediaProvList);
+        setStickerSettingsState(loadedStickerSettings);
 
         const firstId = sessList[0]?.id ?? null;
         setActiveSessionId(firstId);
@@ -216,11 +241,13 @@ export default function App() {
   }, [bootstrapped, settings.sync.lanMdns, settings.sync.autoSyncPaired]);
 
   const reloadWorkspaceData = useCallback(async () => {
-    const [chars, sessList] = await Promise.all([
+    const [chars, books, sessList] = await Promise.all([
       listCharacters(),
+      listWorldBooks(),
       listSessions(),
     ]);
     setCharacters(chars);
+    setWorldBooks(books);
     setSessions(sessList);
     const messageEntries = await Promise.all(
       sessList.map(async (s) => [s.id, await listMessages(s.id)] as const),
@@ -249,7 +276,7 @@ export default function App() {
       (chunk) => {
         const sid = chunk.sessionId;
         const mid = chunk.messageId;
-        if (!sid || !mid) return;
+        if (!sid || !mid || !chunk.delta) return;
         setMessagesBySession((prev) => {
           const list = prev[sid] ?? [];
           const exists = list.some((m) => m.id === mid);
@@ -296,8 +323,12 @@ export default function App() {
         });
       },
       async (payload) => {
-        const refreshed = await listMessages(payload.sessionId);
+        const [refreshed, updatedSessions] = await Promise.all([
+          listMessages(payload.sessionId),
+          listSessions(),
+        ]);
         setMessagesBySession((prev) => ({ ...prev, [payload.sessionId]: refreshed }));
+        setSessions(updatedSessions);
       },
     ).then((fn) => {
       unlisten = fn;
@@ -380,7 +411,12 @@ export default function App() {
         setMessagesBySession((prev) => ({ ...prev, [sid]: updatedMsgs }));
         setSessions(updatedSessions);
       } catch (err) {
+        setMessagesBySession((prev) => ({
+          ...prev,
+          [sid]: (prev[sid] ?? []).filter((m) => m.id !== optimisticId),
+        }));
         showToast(err instanceof Error ? err.message : '发送消息失败');
+        throw err;
       } finally {
         setSending(false);
       }
@@ -416,7 +452,9 @@ export default function App() {
         setSessions(await listSessions());
         showToast('已更新消息内容');
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '编辑消息失败');
+        const msg = err instanceof Error ? err.message : '编辑消息失败';
+        showToast(msg);
+        throw err;
       }
     },
     [activeSession, showToast],
@@ -530,15 +568,29 @@ export default function App() {
   }, []);
 
   const handleSaveCharacter = useCallback(
-    async (card: CharacterCard): Promise<CharacterCard> => {
-      const saved = await upsertCharacter(card);
-      const updatedChars = await listCharacters();
+    async (
+      card: CharacterCard,
+      updatedWorldBooks?: WorldBook[],
+    ): Promise<CharacterCard> => {
+      const saved = await upsertCharacter(card, updatedWorldBooks);
+      const [updatedChars, updatedBooks] = await Promise.all([
+        listCharacters(),
+        listWorldBooks(),
+      ]);
       setCharacters(updatedChars);
+      setWorldBooks(updatedBooks);
       showToast(`已保存角色「${saved.name}」`);
       return saved;
     },
     [showToast],
   );
+
+  const handleManageCharacterWorldBooks = useCallback((characterId: string) => {
+    setDetailOpen(false);
+    setMobileChatOpen(false);
+    setPendingEditCharacterRequest({ characterId, tab: 'worldbooks' });
+    setActiveTab('characters');
+  }, []);
 
   const handleUpdateSessionPersona = useCallback(
     async (sessionId: string, userPersonaName: string, userPersona: string) => {
@@ -687,6 +739,32 @@ export default function App() {
     setActiveTab('settings');
   }, []);
 
+  const handleOpenExperimentalSettings = useCallback(() => {
+    setMobileChatOpen(false);
+    setDetailOpen(false);
+    setSettingsCategory('experimental');
+    setActiveTab('settings');
+  }, []);
+
+  const handleToggleChatStickers = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const updated = await setStickerSettings({
+          chatStickersEnabled: enabled,
+        });
+        setStickerSettingsState(updated);
+        showToast(
+          updated.chatStickersEnabled
+            ? '已开启实验性功能：聊天表情包'
+            : '已关闭聊天表情包（历史表情仍可查看）',
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新聊天表情包开关失败');
+      }
+    },
+    [showToast],
+  );
+
   const handleCompleteOnboarding = useCallback(() => {
     try {
       localStorage.setItem(ONBOARDING_STORAGE_KEY, 'true');
@@ -716,6 +794,7 @@ export default function App() {
     const payload = {
       exportedAt: new Date().toISOString(),
       characters,
+      worldBooks,
       sessions,
       messagesBySession,
       settings,
@@ -730,7 +809,7 @@ export default function App() {
     link.click();
     URL.revokeObjectURL(url);
     showToast('已导出 JSON 备份文件');
-  }, [characters, sessions, messagesBySession, settings, showToast]);
+  }, [characters, worldBooks, sessions, messagesBySession, settings, showToast]);
 
   const hideMobileBottomBar = activeTab === 'messages' && mobileChatOpen;
 
@@ -798,6 +877,8 @@ export default function App() {
                     detailOpen={detailOpen}
                     sendKey={settings.sendKey}
                     slashShortcutEnabled={settings.slashShortcutEnabled}
+                    chatStickersEnabled={stickerSettings.chatStickersEnabled}
+                    stickerLibraryVersion={stickerLibraryVersion}
                     onBackMobile={() => setMobileChatOpen(false)}
                     onToggleDetail={() => setDetailOpen((v) => !v)}
                     onSendMessage={handleSendMessage}
@@ -812,17 +893,20 @@ export default function App() {
                     }}
                     onSwitchPrimaryProvider={handleSwitchPrimaryProvider}
                     onOpenGatewaySettings={handleOpenApiSettings}
+                    onOpenExperimentalSettings={handleOpenExperimentalSettings}
                   />
                   <CharacterDetailDrawer
                     open={detailOpen}
                     character={activeCharacter}
                     session={activeSession}
                     providers={providers}
+                    worldBooks={worldBooks}
                     onClose={() => setDetailOpen(false)}
                     onOpenSettings={() => {
                       setDetailOpen(false);
                       handleOpenApiSettings();
                     }}
+                    onManageWorldBooks={handleManageCharacterWorldBooks}
                     onUpdateSessionPersona={handleUpdateSessionPersona}
                     onCharacterUpdated={(updated) => {
                       setCharacters((prev) =>
@@ -849,8 +933,11 @@ export default function App() {
         {activeTab === 'characters' && (
           <CharactersView
             characters={characters}
+            worldBooks={worldBooks}
             pendingCreatorTab={pendingCreatorTab}
             onClearPendingCreatorTab={() => setPendingCreatorTab(null)}
+            pendingEditRequest={pendingEditCharacterRequest}
+            onClearPendingEditRequest={() => setPendingEditCharacterRequest(null)}
             onStartChat={handleStartChat}
             onSaveCharacter={handleSaveCharacter}
             onDeleteCharacter={handleDeleteCharacter}
@@ -875,6 +962,9 @@ export default function App() {
             mediaProviders={mediaProviders}
             platform={platform}
             initialCategory={settingsCategory}
+            stickerSettings={stickerSettings}
+            onToggleChatStickers={handleToggleChatStickers}
+            onStickerConfirmed={() => setStickerLibraryVersion((v) => v + 1)}
             onSaveProvider={handleSaveProvider}
             onDeleteProvider={handleDeleteProvider}
             onMoveProviderPriority={handleMoveProviderPriority}

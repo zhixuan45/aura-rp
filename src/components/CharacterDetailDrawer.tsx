@@ -20,7 +20,7 @@ import type {
   CharacterCard,
   ProviderConfig,
   Session,
-  WorldInfoSummary,
+  WorldBook,
 } from '../types/models';
 import { Avatar } from './Avatar';
 
@@ -29,8 +29,10 @@ interface CharacterDetailDrawerProps {
   character: CharacterCard | undefined;
   session?: Session;
   providers: ProviderConfig[];
+  worldBooks: WorldBook[];
   onClose: () => void;
   onOpenSettings: () => void;
+  onManageWorldBooks?: (characterId: string) => void;
   onUpdateSessionPersona?: (
     sessionId: string,
     userPersonaName: string,
@@ -44,8 +46,10 @@ export function CharacterDetailDrawer({
   character,
   session,
   providers,
+  worldBooks,
   onClose,
   onOpenSettings,
+  onManageWorldBooks,
   onUpdateSessionPersona,
   onCharacterUpdated,
 }: CharacterDetailDrawerProps) {
@@ -128,7 +132,14 @@ export function CharacterDetailDrawer({
     }
   };
 
-  const worldInfos: WorldInfoSummary[] = [];
+  const linkedWorldBooks: WorldBook[] = [];
+  const seenBookIds = new Set<string>();
+  for (const id of character.worldInfoIds ?? []) {
+    if (seenBookIds.has(id)) continue;
+    seenBookIds.add(id);
+    const found = worldBooks.find((b) => b.id === id);
+    if (found) linkedWorldBooks.push(found);
+  }
   const primaryProvider =
     [...providers].filter((p) => p.enabled).sort((a, b) => a.priority - b.priority)[0] ??
     providers[0];
@@ -360,34 +371,51 @@ export function CharacterDetailDrawer({
 
         {/* World Info */}
         <div>
-          <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
-            <BookOpen className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-            <span>关联世界书</span>
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+              <BookOpen className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              <span>关联世界书</span>
+            </div>
+            {onManageWorldBooks && (
+              <button
+                type="button"
+                onClick={() => onManageWorldBooks(character.id)}
+                className="text-[11px] font-medium text-teal-600 hover:underline dark:text-teal-400"
+              >
+                管理
+              </button>
+            )}
           </div>
-          {worldInfos.length === 0 ? (
+          <p className="mb-2 text-[11px] text-slate-400 dark:text-slate-500">
+            用于该角色的所有对话
+          </p>
+          {linkedWorldBooks.length === 0 ? (
             <div className="rounded-xl bg-[#F7F8FA] p-3 text-xs text-slate-400 dark:bg-[#1f2933] dark:text-slate-500">
-              当前角色未挂载额外词条，使用默认剧情上下文窗口。
+              尚未关联世界书
             </div>
           ) : (
             <div className="space-y-2">
-              {worldInfos.map((wi) => (
-                <div
-                  key={wi.id}
-                  className="rounded-xl border border-[#E5E7EB] bg-[#F7F8FA]/80 p-3 dark:border-[#27323f] dark:bg-[#1f2933]/70"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
-                      {wi.title}
-                    </span>
-                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                      已激活
-                    </span>
+              {linkedWorldBooks.map((book) => {
+                const enabledCount = book.entries.filter((e) => e.enabled).length;
+                return (
+                  <div
+                    key={book.id}
+                    className="rounded-xl border border-[#E5E7EB] bg-[#F7F8FA]/80 p-3 dark:border-[#27323f] dark:bg-[#1f2933]/70"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-medium text-slate-800 dark:text-slate-200">
+                        {book.title || '未命名世界书'}
+                      </span>
+                      <span className="shrink-0 rounded-full bg-teal-500/12 px-2 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300">
+                        已关联
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      共 {book.entries.length} 条词条 · 已启用 {enabledCount} 条
+                    </p>
                   </div>
-                  <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
-                    {wi.summary}
-                  </p>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

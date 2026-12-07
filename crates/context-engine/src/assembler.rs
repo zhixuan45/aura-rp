@@ -2,23 +2,20 @@ use std::collections::HashSet;
 
 use mellowlight_core_types::{
     CacheActivityMode, CharacterCard, ChatMessage, ChatRequest, MemoryEntry, MemoryTier, Message,
+    MessageRole,
 };
 
 use crate::memory::MemoryRetriever;
 use crate::world_info::{WorldInfoEntry, WorldInfoMatcher};
 
-pub const DEFAULT_COLD_RECENT_MESSAGES: usize = 8;
-pub const DEFAULT_WARM_EPOCH_MIN: usize = 12;
-pub const DEFAULT_WARM_EPOCH_MAX: usize = 22;
+/// Budget for raw dialogue, separate from persona, recalled context and output.
+pub const DEFAULT_HISTORY_TOKEN_BUDGET: u32 = 4096;
 pub const DEFAULT_DYNAMIC_MEMORY_TOP_K: usize = 4;
 pub const DEFAULT_DYNAMIC_MEMORY_MAX_TOKENS: u32 = 600;
 
 #[derive(Debug, Clone)]
 pub struct ContextAssembler {
-    pub max_recent_messages: usize,
-    pub cold_recent_messages: usize,
-    pub warm_epoch_min: usize,
-    pub warm_epoch_max: usize,
+    pub history_token_budget: u32,
     pub dynamic_memory_top_k: usize,
     pub dynamic_memory_max_tokens: u32,
 }
@@ -26,65 +23,59 @@ pub struct ContextAssembler {
 impl Default for ContextAssembler {
     fn default() -> Self {
         Self {
-            max_recent_messages: DEFAULT_WARM_EPOCH_MAX,
-            cold_recent_messages: DEFAULT_COLD_RECENT_MESSAGES,
-            warm_epoch_min: DEFAULT_WARM_EPOCH_MIN,
-            warm_epoch_max: DEFAULT_WARM_EPOCH_MAX,
+            history_token_budget: DEFAULT_HISTORY_TOKEN_BUDGET,
             dynamic_memory_top_k: DEFAULT_DYNAMIC_MEMORY_TOP_K,
             dynamic_memory_max_tokens: DEFAULT_DYNAMIC_MEMORY_MAX_TOKENS,
         }
     }
 }
 
+struct HistoryLine<'a> {
+    message: &'a Message,
+    content: std::borrow::Cow<'a, str>,
+    tokens: u64,
+}
+
 impl ContextAssembler {
-    pub fn new(max_recent_messages: usize) -> Self {
-        Self {
-            max_recent_messages,
-            cold_recent_messages: max_recent_messages.min(DEFAULT_COLD_RECENT_MESSAGES),
-            warm_epoch_min: max_recent_messages.min(DEFAULT_WARM_EPOCH_MIN),
-            warm_epoch_max: max_recent_messages,
-            dynamic_memory_top_k: DEFAULT_DYNAMIC_MEMORY_TOP_K,
-            dynamic_memory_max_tokens: DEFAULT_DYNAMIC_MEMORY_MAX_TOKENS,
-        }
-    }
-
-    pub fn with_windows(
-        cold_recent_messages: usize,
-        warm_epoch_min: usize,
-        warm_epoch_max: usize,
-    ) -> Self {
-        let warm_epoch_max = warm_epoch_max.max(warm_epoch_min);
-        Self {
-            max_recent_messages: warm_epoch_max,
-            cold_recent_messages,
-            warm_epoch_min,
-            warm_epoch_max,
-            dynamic_memory_top_k: DEFAULT_DYNAMIC_MEMORY_TOP_K,
-            dynamic_memory_max_tokens: DEFAULT_DYNAMIC_MEMORY_MAX_TOKENS,
-        }
-    }
-
-    pub fn compute_window_start(&self, total_messages: usize, cache_mode: CacheActivityMode) -> usize {
-        match cache_mode {
-            CacheActivityMode::Cold => total_messages.saturating_sub(self.cold_recent_messages),
-            CacheActivityMode::Warm => {
-                if self.warm_epoch_max == 0 {
-                    return total_messages;
-                }
-                let max_w = self.warm_epoch_max;
-                let min_w = self.warm_epoch_min.min(max_w);
-                if total_messages <= max_w {
-                    0
-                } else {
-                    // Advance window start in discrete chunks so `messages[0]` remains pinned
-                    // across consecutive Warm turns until batch compaction catches up.
-                    let stride = (max_w - min_w).max(1);
-                    let overflow = total_messages - max_w;
-                    let epochs = overflow.div_ceil(stride);
-                    (epochs * stride).min(total_messages)
-                }
+    fn history_window<'a>(&self, history: &'a [Message]) -> Vec<HistoryLine<'a>> {
+        let mut lines = std::collections::VecDeque::<HistoryLine>::new();
+        let budget = u64::from(self.history_token_budget);
+        let mut tokens = 0;
+        let mut dropped_history = false;
+        for message in history {
+            let Some(branch) = message
+                .branches
+                .get(message.active_branch)
+                .or_else(|| message.branches.first())
+            else {
+                continue;
+            };
+            if branch.content.is_empty() {
+                continue;
+            }
+            let content = crate::inline_stickers::model_message_content(branch);
+            let cost = u64::from(crate::memory::estimate_tokens(&content)) + 4;
+            lines.push_back(HistoryLine {
+                message,
+                content,
+                tokens: cost,
+            });
+            tokens += cost;
+            // Leave room for subsequent turns. Always keep the latest message, even if oversized.
+            let target = if tokens > budget {
+                budget * 3 / 4
+            } else {
+                budget
+            };
+            while lines.len() > 1
+                && (tokens > target
+                    || (dropped_history && lines[0].message.role == MessageRole::Assistant))
+            {
+                tokens -= lines.pop_front().unwrap().tokens;
+                dropped_history = true;
             }
         }
+        lines.into()
     }
 
     pub fn assemble_parts(
@@ -94,7 +85,6 @@ impl ContextAssembler {
         memories: &[MemoryEntry],
         world_info: &[WorldInfoEntry],
         history: &[Message],
-        cache_mode: CacheActivityMode,
     ) -> (String, Option<String>, Vec<ChatMessage>) {
         self.assemble_parts_with_persona(
             card,
@@ -103,7 +93,6 @@ impl ContextAssembler {
             memories,
             world_info,
             history,
-            cache_mode,
         )
     }
 
@@ -115,30 +104,24 @@ impl ContextAssembler {
         memories: &[MemoryEntry],
         world_info: &[WorldInfoEntry],
         history: &[Message],
-        cache_mode: CacheActivityMode,
     ) -> (String, Option<String>, Vec<ChatMessage>) {
-        let all_non_empty: Vec<ChatMessage> = history
+        let window = self.history_window(history);
+        let chat_messages: Vec<ChatMessage> = window
             .iter()
-            .filter_map(|msg| {
-                let content = msg
-                    .branches
-                    .get(msg.active_branch)
-                    .or_else(|| msg.branches.first())
-                    .map(|b| b.content.clone())
-                    .unwrap_or_default();
-                if content.is_empty() {
-                    None
-                } else {
-                    Some(ChatMessage {
-                        role: msg.role,
-                        content,
-                    })
-                }
+            .map(|line| ChatMessage {
+                role: line.message.role,
+                content: line.content.to_string(),
             })
             .collect();
-
-        let window_start = self.compute_window_start(all_non_empty.len(), cache_mode);
-        let chat_messages = all_non_empty[window_start..].to_vec();
+        // A snapshot becomes useful once any of its covered dialogue leaves the raw window.
+        let first_raw_ts = window.first().map(|line| line.message.created_at);
+        let covers_older_dialogue =
+            |m: &MemoryEntry| first_raw_ts.is_some_and(|first| m.source_start_ts < first);
+        let last_ts = history.last().map(|m| m.created_at);
+        let memories: Vec<&MemoryEntry> = memories
+            .iter()
+            .filter(|m| last_ts.is_some_and(|last| m.source_end_ts <= last))
+            .collect();
 
         let mut scan_corpus = String::new();
         for msg in &chat_messages {
@@ -187,7 +170,10 @@ impl ContextAssembler {
 
         let mut pinned_core_long_term: Vec<&MemoryEntry> = memories
             .iter()
-            .filter(|m| m.tier == MemoryTier::LongTerm && m.pinned_core && !m.content.trim().is_empty())
+            .copied()
+            .filter(|m| {
+                m.tier == MemoryTier::LongTerm && m.pinned_core && !m.content.trim().is_empty()
+            })
             .collect();
         pinned_core_long_term.sort_by(|a, b| {
             a.created_at
@@ -208,7 +194,12 @@ impl ContextAssembler {
 
         let mut short_term_snapshots: Vec<&MemoryEntry> = memories
             .iter()
-            .filter(|m| m.tier == MemoryTier::ShortTerm && !m.content.trim().is_empty())
+            .copied()
+            .filter(|m| {
+                m.tier == MemoryTier::ShortTerm
+                    && covers_older_dialogue(m)
+                    && !m.content.trim().is_empty()
+            })
             .collect();
         short_term_snapshots.sort_by(|a, b| {
             a.source_start_ts
@@ -217,17 +208,7 @@ impl ContextAssembler {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let st_start = match cache_mode {
-            CacheActivityMode::Cold => short_term_snapshots.len().saturating_sub(6),
-            CacheActivityMode::Warm => {
-                if short_term_snapshots.len() <= 16 {
-                    0
-                } else {
-                    let overflow = short_term_snapshots.len() - 16;
-                    overflow.div_ceil(8) * 8
-                }
-            }
-        };
+        let st_start = short_term_snapshots.len().saturating_sub(16);
         let active_short_term = &short_term_snapshots[st_start..];
         let mut included_in_system_ids: HashSet<&str> = pinned_core_long_term
             .iter()
@@ -241,7 +222,10 @@ impl ContextAssembler {
                     format!("- [{}] {}", m.title.trim(), m.content.trim())
                 })
                 .collect();
-            system_parts.push(format!("[Short-Term Memory Snapshots]\n{}", lines.join("\n")));
+            system_parts.push(format!(
+                "[Short-Term Memory Snapshots]\n{}",
+                lines.join("\n")
+            ));
         }
 
         // Dynamic context ONLY (never inside system_prompt): on-demand recalled memories + triggered WorldInfo.
@@ -259,7 +243,8 @@ impl ContextAssembler {
 
         let recall_pool: Vec<MemoryEntry> = memories
             .iter()
-            .filter(|m| !included_in_system_ids.contains(m.id.as_str()))
+            .copied()
+            .filter(|m| covers_older_dialogue(m) && !included_in_system_ids.contains(m.id.as_str()))
             .cloned()
             .collect();
         let recalled = MemoryRetriever::retrieve(
@@ -298,14 +283,8 @@ impl ContextAssembler {
         world_info: &[WorldInfoEntry],
         history: &[Message],
     ) -> (String, Vec<ChatMessage>) {
-        let (system_prompt, _, chat_messages) = self.assemble_parts(
-            card,
-            long_term_summary,
-            &[],
-            world_info,
-            history,
-            CacheActivityMode::Cold,
-        );
+        let (system_prompt, _, chat_messages) =
+            self.assemble_parts(card, long_term_summary, &[], world_info, history);
         (system_prompt, chat_messages)
     }
 
@@ -355,7 +334,6 @@ impl ContextAssembler {
             memories,
             world_info,
             history,
-            cache_mode,
         );
         ChatRequest {
             session_id: session_id.into(),
@@ -394,9 +372,9 @@ impl ContextAssembler {
 
 #[cfg(test)]
 mod tests {
-    use mellowlight_core_types::{MessageBranch, MessageRole};
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
+    use mellowlight_core_types::{MessageBranch, MessageRole};
 
     use super::*;
     use crate::memory::estimate_tokens;
@@ -448,6 +426,7 @@ mod tests {
                     MessageRole::Assistant
                 },
                 branches: vec![MessageBranch {
+                    sticker_descriptions: Default::default(),
                     id: format!("b{i}"),
                     content: format!("Turn {i}"),
                     media_attachments: vec![],
@@ -535,10 +514,8 @@ mod tests {
         let ids: Vec<&str> = hit.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["1", "3"]);
 
-        let hit_secondary = WorldInfoMatcher::collect_triggered(
-            &entries,
-            "She held a glowing aetherium crystal.",
-        );
+        let hit_secondary =
+            WorldInfoMatcher::collect_triggered(&entries, "She held a glowing aetherium crystal.");
         assert_eq!(hit_secondary.len(), 1);
         assert_eq!(hit_secondary[0].id, "2");
     }
@@ -547,7 +524,8 @@ mod tests {
     fn context_assembler_places_world_info_and_recalled_memories_in_dynamic_context() {
         let card = make_card();
         let mut history = make_history(5);
-        history[4].branches[0].content = "Let's visit the observatory and check the pocket watch.".into();
+        history[4].branches[0].content =
+            "Let's visit the observatory and check the pocket watch.".into();
 
         let wi = vec![WorldInfoEntry {
             id: "obs".into(),
@@ -587,8 +565,8 @@ mod tests {
                 content: "Luna brewed chamomile tea before dusk.".into(),
                 importance: 55,
                 pinned_core: false,
-                source_start_ts: 10,
-                source_end_ts: 20,
+                source_start_ts: 0,
+                source_end_ts: 1,
                 token_estimate: 12,
                 created_at: 20,
                 updated_at: 20,
@@ -605,13 +583,18 @@ mod tests {
                 pinned_core: false,
                 source_start_ts: 2,
                 source_end_ts: 3,
-                token_estimate: estimate_tokens("The silver pocket watch unlocks the observatory brass telescope."),
+                token_estimate: estimate_tokens(
+                    "The silver pocket watch unlocks the observatory brass telescope.",
+                ),
                 created_at: 3,
                 updated_at: 3,
             },
         ];
 
-        let assembler = ContextAssembler::new(2);
+        let assembler = ContextAssembler {
+            history_token_budget: 16,
+            ..Default::default()
+        };
         let req = assembler.assemble_with_memory(
             "s1",
             &card,
@@ -625,15 +608,18 @@ mod tests {
         );
 
         assert_eq!(req.cache_mode, CacheActivityMode::Cold);
-        assert_eq!(req.messages.len(), 2);
-        assert_eq!(req.messages[0].content, "Turn 3");
-        assert!(req.messages[1].content.contains("observatory"));
+        assert_eq!(req.messages.len(), 1);
+        assert!(req.messages[0].content.contains("observatory"));
 
         // Static prefix only in system_prompt
         assert!(req.system_prompt.contains("You are Luna."));
-        assert!(req.system_prompt.contains("[Character Visual Tags]: silver hair"));
+        assert!(req
+            .system_prompt
+            .contains("[Character Visual Tags]: silver hair"));
         assert!(req.system_prompt.contains("[Core Long-Term Memories]"));
-        assert!(req.system_prompt.contains("keeper of the northern observatory"));
+        assert!(req
+            .system_prompt
+            .contains("keeper of the northern observatory"));
         assert!(req.system_prompt.contains("[Long-Term Memory Summary]"));
         assert!(req.system_prompt.contains("old star chart"));
         assert!(req.system_prompt.contains("[Short-Term Memory Snapshots]"));
@@ -649,77 +635,46 @@ mod tests {
         assert!(dyn_ctx.contains("brass telescope"));
         assert!(dyn_ctx.contains("[World Info]"));
         assert!(dyn_ctx.contains("northern sky"));
+
+        // After background distillation the same raw dialogue still has the same prefix.
+        let roomy = ContextAssembler::default();
+        let recent = &memories[1..2];
+        let before = roomy.assemble_parts(&card, None, &[], &wi, &history);
+        let after = roomy.assemble_parts(&card, None, recent, &wi, &history);
+        assert_eq!(before, after);
+
+        // Regenerating before a memory's source range must not reveal the later events.
+        let past = assembler.assemble_parts(&card, None, &memories, &[], &history[..1]);
+        assert!(!past.0.contains("chamomile"));
+        assert!(!past.0.contains("northern observatory"));
+        assert!(past.1.is_none());
     }
 
     #[test]
-    fn cold_window_is_lean_and_warm_epoch_pins_messages_zero() {
+    fn cache_activity_does_not_change_context_and_budget_slides_in_batches() {
         let card = make_card();
-        let assembler = ContextAssembler::default();
+        let assembler = ContextAssembler {
+            history_token_budget: 60,
+            ..Default::default()
+        };
+        let request = |history: &[Message], mode| {
+            assembler.assemble_with_memory("s", &card, None, &[], &[], history, None, None, mode)
+        };
+        let history = make_history(13); // 6 estimated tokens per line, including role overhead.
+        let cold = request(&history[..11], CacheActivityMode::Cold);
+        let warm = request(&history[..11], CacheActivityMode::Warm);
+        assert_eq!(cold.messages, warm.messages);
+        assert_eq!(cold.system_prompt, warm.system_prompt);
+        assert_eq!(cold.dynamic_context, warm.dynamic_context);
+        assert_ne!(cold.cache_mode, warm.cache_mode);
+        assert_eq!(cold.messages[0].content, "Turn 4");
+        let next = request(&history, CacheActivityMode::Cold);
+        assert!(next.messages.starts_with(&cold.messages));
 
-        // Cold mode: 25 turns -> lean window of 8 recent messages (Turn 17..25)
-        let hist_25 = make_history(25);
-        let cold_req = assembler.assemble_with_memory(
-            "s1",
-            &card,
-            None,
-            &[],
-            &[],
-            &hist_25,
-            None,
-            None,
-            CacheActivityMode::Cold,
-        );
-        assert_eq!(cold_req.messages.len(), 8);
-        assert_eq!(cold_req.messages[0].content, "Turn 17");
-        assert_eq!(cold_req.cache_mode, CacheActivityMode::Cold);
-
-        // Warm mode: turns 23..=32 keep messages[0] pinned at Turn 10 (epoch stride = 10)
-        let hist_23 = make_history(23);
-        let warm_23 = assembler.assemble_with_memory(
-            "s1",
-            &card,
-            None,
-            &[],
-            &[],
-            &hist_23,
-            None,
-            None,
-            CacheActivityMode::Warm,
-        );
-        assert_eq!(warm_23.messages.len(), 13);
-        assert_eq!(warm_23.messages[0].content, "Turn 10");
-        assert_eq!(warm_23.cache_mode, CacheActivityMode::Warm);
-
-        let hist_32 = make_history(32);
-        let warm_32 = assembler.assemble_with_memory(
-            "s1",
-            &card,
-            None,
-            &[],
-            &[],
-            &hist_32,
-            None,
-            None,
-            CacheActivityMode::Warm,
-        );
-        assert_eq!(warm_32.messages.len(), 22);
-        assert_eq!(warm_32.messages[0].content, "Turn 10");
-        assert_eq!(warm_32.system_prompt, warm_23.system_prompt);
-
-        // Turn 33 advances epoch to Turn 20
-        let hist_33 = make_history(33);
-        let warm_33 = assembler.assemble_with_memory(
-            "s1",
-            &card,
-            None,
-            &[],
-            &[],
-            &hist_33,
-            None,
-            None,
-            CacheActivityMode::Warm,
-        );
-        assert_eq!(warm_33.messages.len(), 13);
-        assert_eq!(warm_33.messages[0].content, "Turn 20");
+        let mut oversized = history;
+        oversized.last_mut().unwrap().branches[0].content = "测试".repeat(200);
+        let latest = request(&oversized, CacheActivityMode::Cold);
+        assert_eq!(latest.messages.len(), 1);
+        assert_eq!(latest.messages[0].content, "测试".repeat(200));
     }
 }

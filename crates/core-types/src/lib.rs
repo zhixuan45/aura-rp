@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod stickers;
+pub use stickers::{Sticker, StickerClassification, StickerDraft, StickerSettings};
+
 pub type CoreResult<T> = Result<T, CoreError>;
 
 #[derive(Debug, Error)]
@@ -78,6 +81,32 @@ pub struct CharacterCard {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct WorldBookEntry {
+    pub id: String,
+    pub title: String,
+    pub keys: Vec<String>,
+    pub content: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_regex: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_sensitive: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldBook {
+    pub id: String,
+    pub title: String,
+    pub entries: Vec<WorldBookEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct Session {
     pub id: String,
     pub character_id: String,
@@ -114,6 +143,9 @@ pub struct Message {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageBranch {
+    /// Confirmed descriptions at send time, so history stays meaningful on another device.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sticker_descriptions: BTreeMap<String, String>,
     pub id: String,
     pub content: String,
     pub media_attachments: Vec<MediaAttachment>,
@@ -246,10 +278,10 @@ impl ProviderConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum CacheActivityMode {
-    /// Low-frequency / cold conversation (>3m gap or first turn): minimize cold tokens and avoid write/storage surcharges.
+    /// First turn or inactive session: omit optional provider cache-write hints.
     #[default]
     Cold,
-    /// Active multi-turn streak (<3m between turns): preserve append-only prefix for cache hits.
+    /// Active conversation: allow provider-specific prompt caching hints.
     Warm,
 }
 
@@ -483,6 +515,8 @@ pub struct ModelProfileCalibration {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelTuningProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_token_budget: Option<u32>,
     pub model_key: String,
     pub template_id: String,
     pub custom_prompt: String,
@@ -770,6 +804,29 @@ mod tests {
 
         let roundtrip: CharacterCard = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, card);
+
+        let book = WorldBook {
+            id: "book-1".into(),
+            title: "Moon Archive".into(),
+            entries: vec![WorldBookEntry {
+                id: "entry-1".into(),
+                title: "Clocktower".into(),
+                keys: vec!["clocktower".into()],
+                content: "It rings at midnight.".into(),
+                enabled: true,
+                secondary_keys: Some(vec!["midnight".into()]),
+                use_regex: Some(false),
+                priority: Some(5),
+                case_sensitive: Some(false),
+            }],
+        };
+        let book_json = serde_json::to_string(&book).unwrap();
+        assert!(book_json.contains("\"secondaryKeys\""));
+        assert!(book_json.contains("\"useRegex\""));
+        assert_eq!(
+            serde_json::from_str::<WorldBook>(&book_json).unwrap(),
+            book
+        );
 
         let mp = MediaProviderConfig {
             id: "mp-1".into(),

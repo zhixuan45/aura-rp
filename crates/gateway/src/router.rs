@@ -1,20 +1,29 @@
 use std::sync::Arc;
 
+use futures::StreamExt;
 use mellowlight_core_types::{
     ChatChunk, ChatRequest, ConsistencyWorkflowConfig, CoreError, CoreResult, ModelTier,
-    ProviderConfig, ProviderKind, TokenUsage,
+    ProviderConfig, ProviderKind, Sticker, TokenUsage,
 };
-use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::chat_tools::{
+    definitions as chat_sticker_tool_definitions, sanitize_model_marker_text, sticker_token,
+    StickerToolExecutor,
+};
 use crate::consistency::{
     compile_request_for_provider_with_tier, normalize_response_for_provider, resolve_model_tuning,
 };
 use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiCompatProvider;
-use crate::provider::{ChatCompletion, ChatProvider, ChatStream};
+use crate::provider::{
+    ChatCompletion, ChatProvider, ChatStream, ChatToolExchange, ChatToolResult, ChatToolTurn,
+    ChatToolTurnPart,
+};
 use crate::rate_limit::{RateLimiter, RateLimiterRegistry};
+
+const MAX_STICKER_TOOL_ROUNDS: usize = 4;
 
 pub const DEFAULT_REFUSAL_MARKERS: [&str; 6] = [
     "i cannot fulfill this request",
@@ -67,6 +76,7 @@ pub struct FailoverRouter {
     character_name: Option<String>,
     active_tier: Option<ModelTier>,
     low_tier_prompt: Option<String>,
+    chat_stickers: Vec<Sticker>,
 }
 
 impl FailoverRouter {
@@ -85,6 +95,7 @@ impl FailoverRouter {
             character_name: None,
             active_tier: None,
             low_tier_prompt: None,
+            chat_stickers: Vec::new(),
         }
     }
 
@@ -161,6 +172,11 @@ impl FailoverRouter {
         self
     }
 
+    pub fn with_chat_stickers(mut self, stickers: Vec<Sticker>) -> Self {
+        self.chat_stickers = stickers;
+        self
+    }
+
     pub fn entry_ids(&self) -> Vec<&str> {
         self.entries.iter().map(|e| e.config.id.as_str()).collect()
     }
@@ -192,6 +208,9 @@ impl FailoverRouter {
     }
 
     pub async fn stream_chat(&self, request: &ChatRequest) -> CoreResult<ChatStream> {
+        if !self.chat_stickers.is_empty() {
+            return self.stream_chat_with_stickers(request).await;
+        }
         let (stream, _) = self.stream_chat_with_family(request).await?;
         Ok(stream)
     }
@@ -200,7 +219,50 @@ impl FailoverRouter {
         let lower = text.trim_start().to_lowercase();
         (lower.starts_with("<think>") && !lower.contains("</think>"))
             || (lower.starts_with("<thought>") && !lower.contains("</thought>"))
-            || (lower.len() < 9 && ("<think>".starts_with(&lower) || "<thought>".starts_with(&lower)))
+            || (lower.len() < 9
+                && ("<think>".starts_with(&lower) || "<thought>".starts_with(&lower)))
+    }
+
+    fn compile_for_entry(&self, request: &ChatRequest, entry: &RouterEntry) -> ChatRequest {
+        let active_workflow = self
+            .consistency
+            .as_ref()
+            .filter(|workflow| workflow.enabled);
+        match active_workflow {
+            Some(workflow) => compile_request_for_provider_with_tier(
+                request,
+                &entry.config,
+                workflow,
+                self.character_name.as_deref(),
+                self.active_tier,
+                self.low_tier_prompt.as_deref(),
+            ),
+            None => compile_request_for_provider_with_tier(
+                request,
+                &entry.config,
+                &ConsistencyWorkflowConfig {
+                    enabled: false,
+                    ..ConsistencyWorkflowConfig::default()
+                },
+                self.character_name.as_deref(),
+                self.active_tier,
+                self.low_tier_prompt.as_deref(),
+            ),
+        }
+    }
+
+    async fn acquire_tool_turn_limit(
+        &self,
+        entry: &RouterEntry,
+        request: &ChatRequest,
+    ) -> CoreResult<()> {
+        let estimated_tokens = Self::estimate_tokens(request);
+        if self.wait_for_rate_limit {
+            entry.rate_limiter.acquire(estimated_tokens).await?;
+        } else {
+            entry.rate_limiter.try_acquire(estimated_tokens)?;
+        }
+        Ok(())
     }
 
     async fn stream_chat_with_family(
@@ -217,27 +279,7 @@ impl FailoverRouter {
 
         for entry in &self.entries {
             let active_workflow = self.consistency.as_ref().filter(|w| w.enabled);
-            let compiled_request = match active_workflow {
-                Some(wf) => compile_request_for_provider_with_tier(
-                    request,
-                    &entry.config,
-                    wf,
-                    self.character_name.as_deref(),
-                    self.active_tier,
-                    self.low_tier_prompt.as_deref(),
-                ),
-                None => compile_request_for_provider_with_tier(
-                    request,
-                    &entry.config,
-                    &ConsistencyWorkflowConfig {
-                        enabled: false,
-                        ..ConsistencyWorkflowConfig::default()
-                    },
-                    self.character_name.as_deref(),
-                    self.active_tier,
-                    self.low_tier_prompt.as_deref(),
-                ),
-            };
+            let compiled_request = self.compile_for_entry(request, entry);
             let estimated_tokens = Self::estimate_tokens(&compiled_request);
 
             if self.wait_for_rate_limit {
@@ -283,8 +325,9 @@ impl FailoverRouter {
             });
 
             loop {
-                let waiting_for_think =
-                    strip_think && Self::has_unclosed_think_block(&prefix_text) && prefix_text.len() < 8192;
+                let waiting_for_think = strip_think
+                    && Self::has_unclosed_think_block(&prefix_text)
+                    && prefix_text.len() < 8192;
                 let enough_visible = if let Some(wf) = active_workflow {
                     let (cleaned, _) = normalize_response_for_provider(
                         &prefix_text,
@@ -399,8 +442,197 @@ impl FailoverRouter {
         }))
     }
 
+    async fn complete_sticker_tool_chain(
+        &self,
+        entry: &RouterEntry,
+        request: &ChatRequest,
+    ) -> CoreResult<(ChatCompletion, Option<String>)> {
+        let tools = chat_sticker_tool_definitions();
+        let mut executor = StickerToolExecutor::new(self.chat_stickers.clone());
+        let mut history = Vec::new();
+        let mut content = String::new();
+        let mut model_used = None;
+        let mut token_usage = None;
+        let mut finish_reason = None;
+        let mut completed = false;
+        let mut pending_visible_text = String::new();
+
+        for round_index in 0..MAX_STICKER_TOOL_ROUNDS {
+            self.acquire_tool_turn_limit(entry, request).await?;
+            let turn = entry
+                .provider
+                .complete_tool_turn(request, &tools, &history)
+                .await?;
+            merge_tool_usage(&mut token_usage, turn.token_usage);
+            if turn.model_used.is_some() {
+                model_used = turn.model_used.clone();
+            }
+            if turn.finish_reason.is_some() {
+                finish_reason = turn.finish_reason.clone();
+            }
+
+            let mut tool_results = Vec::new();
+            for (part_index, part) in turn.parts.iter().enumerate() {
+                match part {
+                    ChatToolTurnPart::Text(text) => {
+                        pending_visible_text.push_str(text);
+                    }
+                    ChatToolTurnPart::ToolCall(call) => {
+                        let call_identity = call
+                            .id
+                            .as_deref()
+                            .filter(|id| !id.trim().is_empty())
+                            .map(|id| format!("id:{id}"))
+                            .unwrap_or_else(|| format!("round:{round_index}:index:{part_index}"));
+                        let outcome = executor.execute(call, &call_identity);
+                        if let Some(sticker_id) = outcome.inserted_sticker_id {
+                            content.push_str(&sanitize_model_marker_text(&pending_visible_text));
+                            pending_visible_text.clear();
+                            content.push_str(&sticker_token(&sticker_id));
+                        }
+                        tool_results.push(ChatToolResult {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            result: outcome.result,
+                        });
+                    }
+                }
+            }
+
+            if tool_results.is_empty() {
+                completed = true;
+                break;
+            }
+            history.push(ChatToolExchange {
+                assistant: turn,
+                results: tool_results,
+            });
+        }
+
+        if !completed {
+            self.acquire_tool_turn_limit(entry, request).await?;
+            let turn: ChatToolTurn = entry
+                .provider
+                .complete_tool_turn(request, &[], &history)
+                .await?;
+            merge_tool_usage(&mut token_usage, turn.token_usage);
+            if turn.model_used.is_some() {
+                model_used = turn.model_used;
+            }
+            if turn.finish_reason.is_some() {
+                finish_reason = turn.finish_reason;
+            }
+            for part in turn.parts {
+                if let ChatToolTurnPart::Text(text) = part {
+                    pending_visible_text.push_str(&text);
+                }
+            }
+        }
+
+        content.push_str(&sanitize_model_marker_text(&pending_visible_text));
+
+        if let Some(workflow) = self
+            .consistency
+            .as_ref()
+            .filter(|workflow| workflow.enabled)
+        {
+            let (normalized, _) = normalize_response_for_provider(
+                &content,
+                self.character_name.as_deref(),
+                &entry.config,
+                workflow,
+            );
+            content = normalized;
+        }
+
+        Ok((
+            ChatCompletion {
+                content,
+                model_used,
+                token_usage,
+            },
+            finish_reason,
+        ))
+    }
+
+    async fn stream_chat_with_stickers(&self, request: &ChatRequest) -> CoreResult<ChatStream> {
+        if self.entries.is_empty() {
+            return Err(CoreError::Gateway(
+                "no enabled providers configured".to_string(),
+            ));
+        }
+
+        let mut last_error = None;
+        let mut unsupported_candidates = 0usize;
+        for entry in &self.entries {
+            let compiled_request = self.compile_for_entry(request, entry);
+            if !entry.provider.supports_native_tools() {
+                unsupported_candidates += 1;
+                last_error = Some(CoreError::Gateway(format!(
+                    "provider {} does not support native chat tools",
+                    entry.config.id
+                )));
+                continue;
+            }
+
+            match self
+                .complete_sticker_tool_chain(entry, &compiled_request)
+                .await
+            {
+                Ok((completion, finish_reason)) => {
+                    let chunk = ChatChunk {
+                        delta: completion.content,
+                        done: true,
+                        model_used: completion.model_used,
+                        token_usage: completion.token_usage,
+                        finish_reason: finish_reason.or_else(|| Some("stop".to_string())),
+                    };
+                    return Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])));
+                }
+                Err(err) if Self::is_failover_error(&err) => {
+                    if matches!(err, CoreError::HttpStatus { status: 429, .. }) {
+                        entry.rate_limiter.record_upstream_rate_limit(30_000);
+                    }
+                    tracing::warn!(
+                        provider = %entry.config.id,
+                        model = %entry.config.model,
+                        error = %err,
+                        "sticker tool chain failed, failing over before emitting buffered output"
+                    );
+                    last_error = Some(err);
+                }
+                Err(err) if is_tool_unsupported_error(&err) => {
+                    unsupported_candidates += 1;
+                    tracing::warn!(
+                        provider = %entry.config.id,
+                        model = %entry.config.model,
+                        error = %err,
+                        "provider or model rejected native tools, trying another capable candidate"
+                    );
+                    last_error = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if unsupported_candidates == self.entries.len() {
+            return Err(CoreError::Gateway(
+                "sticker tools are enabled, but no configured provider supports native tool calls"
+                    .to_string(),
+            ));
+        }
+        Err(last_error.unwrap_or_else(|| {
+            CoreError::Gateway("all providers in sticker tool chain failed".to_string())
+        }))
+    }
+
     pub async fn complete_chat(&self, request: &ChatRequest) -> CoreResult<ChatCompletion> {
-        let (mut stream, winning_config) = self.stream_chat_with_family(request).await?;
+        let (mut stream, winning_config) = if self.chat_stickers.is_empty() {
+            let (stream, config) = self.stream_chat_with_family(request).await?;
+            (stream, Some(config))
+        } else {
+            (self.stream_chat(request).await?, None)
+        };
         let mut content = String::new();
         let mut model_used = None;
         let mut token_usage: Option<TokenUsage> = None;
@@ -416,12 +648,14 @@ impl FailoverRouter {
             }
         }
 
-        if let Some(ref wf) = self.consistency {
+        if let (Some(winning_config), Some(wf)) =
+            (winning_config.as_ref(), self.consistency.as_ref())
+        {
             if wf.enabled {
                 let (normalized, _) = normalize_response_for_provider(
                     &content,
                     self.character_name.as_deref(),
-                    &winning_config,
+                    winning_config,
                     wf,
                 );
                 content = normalized;
@@ -436,12 +670,68 @@ impl FailoverRouter {
     }
 }
 
+fn merge_tool_usage(total: &mut Option<TokenUsage>, next: Option<TokenUsage>) {
+    let Some(next) = next else {
+        return;
+    };
+    let current = total.get_or_insert(TokenUsage {
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    });
+    current.prompt_tokens = current.prompt_tokens.saturating_add(next.prompt_tokens);
+    current.completion_tokens = current
+        .completion_tokens
+        .saturating_add(next.completion_tokens);
+    current.cached_tokens = merge_optional_usage(current.cached_tokens, next.cached_tokens);
+    current.cache_write_tokens =
+        merge_optional_usage(current.cache_write_tokens, next.cache_write_tokens);
+}
+
+fn merge_optional_usage(current: Option<u32>, next: Option<u32>) -> Option<u32> {
+    match (current, next) {
+        (Some(current), Some(next)) => Some(current.saturating_add(next)),
+        (Some(current), None) => Some(current),
+        (None, Some(next)) => Some(next),
+        (None, None) => None,
+    }
+}
+
+fn is_tool_unsupported_error(error: &CoreError) -> bool {
+    match error {
+        CoreError::Gateway(message) => {
+            let lower = message.to_lowercase();
+            lower.contains("does not support native chat tools")
+                || (lower.contains("tool")
+                    && (lower.contains("unsupported")
+                        || lower.contains("not support")
+                        || lower.contains("not supported")))
+        }
+        CoreError::HttpStatus { status, message } => {
+            let lower = message.to_lowercase();
+            matches!(*status, 400 | 404 | 422)
+                && (lower.contains("tool") || lower.contains("function"))
+                && (lower.contains("unsupported")
+                    || lower.contains("not support")
+                    || lower.contains("not supported")
+                    || lower.contains("invalid"))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
-    use mellowlight_core_types::{CacheActivityMode, ChatMessage, MessageRole, ProviderKind};
     use async_trait::async_trait;
+    use mellowlight_core_types::{
+        CacheActivityMode, ChatMessage, MessageRole, ProviderKind, Sticker,
+    };
+    use serde_json::json;
 
     use super::*;
     use crate::compile_request_for_provider;
@@ -449,6 +739,7 @@ mod tests {
     use crate::openai::{
         build_openai_payload, build_openai_payload_for_endpoint, parse_openai_sse_line,
     };
+    use crate::provider::{ChatToolCall, ChatToolDefinition};
 
     enum MockBehavior {
         Success(Vec<&'static str>),
@@ -541,6 +832,92 @@ mod tests {
         }
     }
 
+    struct ToolMockProvider {
+        id: String,
+        model: String,
+        turns: Mutex<VecDeque<CoreResult<ChatToolTurn>>>,
+        tool_names_seen: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ChatProvider for ToolMockProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn model(&self) -> &str {
+            &self.model
+        }
+
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        async fn stream_chat(&self, _request: &ChatRequest) -> CoreResult<ChatStream> {
+            Err(CoreError::Gateway(
+                "tool mock does not expose the legacy stream".into(),
+            ))
+        }
+
+        async fn complete_tool_turn(
+            &self,
+            _request: &ChatRequest,
+            tools: &[ChatToolDefinition],
+            _history: &[ChatToolExchange],
+        ) -> CoreResult<ChatToolTurn> {
+            self.tool_names_seen.lock().unwrap().push(
+                tools
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect::<Vec<_>>(),
+            );
+            self.turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(CoreError::Gateway("mock tool turns exhausted".into())))
+        }
+    }
+
+    fn tool_turn(parts: Vec<ChatToolTurnPart>, usage: TokenUsage) -> ChatToolTurn {
+        ChatToolTurn {
+            parts,
+            assistant_payload: json!({ "role": "assistant", "content": "" }),
+            model_used: Some("tool-model".into()),
+            token_usage: Some(usage),
+            finish_reason: Some("tool_calls".into()),
+        }
+    }
+
+    fn sticker_catalog() -> Vec<Sticker> {
+        vec![Sticker {
+            id: "happy-cat".into(),
+            category: "开心".into(),
+            keywords: vec!["猫".into(), "开心".into()],
+            description: "一只开心鼓掌的猫".into(),
+            mime_type: "image/png".into(),
+        }]
+    }
+
+    fn tool_router(
+        turns: Vec<CoreResult<ChatToolTurn>>,
+    ) -> (FailoverRouter, Arc<ToolMockProvider>) {
+        let provider = Arc::new(ToolMockProvider {
+            id: "tool-provider".into(),
+            model: "tool-model".into(),
+            turns: Mutex::new(turns.into()),
+            tool_names_seen: Mutex::new(Vec::new()),
+        });
+        let entry = RouterEntry::new(
+            provider_cfg("tool-provider", 1, 60, 100_000),
+            provider.clone(),
+        );
+        (
+            FailoverRouter::new(vec![entry]).with_chat_stickers(sticker_catalog()),
+            provider,
+        )
+    }
+
     fn provider_cfg(id: &str, priority: u32, rpm: u32, tpm: u32) -> ProviderConfig {
         ProviderConfig {
             id: id.to_string(),
@@ -588,10 +965,7 @@ mod tests {
         assert_eq!(chunk.delta, "Hello world");
         assert!(chunk.done);
         assert_eq!(chunk.model_used.as_deref(), Some("gemini-2.5-pro"));
-        assert_eq!(
-            chunk.token_usage,
-            Some(TokenUsage::new(15, 6))
-        );
+        assert_eq!(chunk.token_usage, Some(TokenUsage::new(15, 6)));
         assert_eq!(chunk.finish_reason.as_deref(), Some("STOP"));
     }
 
@@ -762,6 +1136,7 @@ mod tests {
 
         let mut wf = ConsistencyWorkflowConfig::default();
         wf.model_overrides.push(ModelTuningProfile {
+            history_token_budget: None,
             model_key: model_tuning_key("ds", "deepseek-chat"),
             template_id: "cinematic".into(),
             custom_prompt: "保持冷静细腻的叙事质感。".into(),
@@ -780,7 +1155,9 @@ mod tests {
         let req_with_user = ChatRequest {
             session_id: "sess-tail".into(),
             system_prompt: "你是白露，天文台守夜人。".into(),
-            dynamic_context: Some("[Recalled Memories]\n昨夜约定在屋顶观星。\n\n[World Info]\n北境天文台。".into()),
+            dynamic_context: Some(
+                "[Recalled Memories]\n昨夜约定在屋顶观星。\n\n[World Info]\n北境天文台。".into(),
+            ),
             messages: vec![
                 ChatMessage {
                     role: MessageRole::User,
@@ -806,18 +1183,12 @@ mod tests {
         assert!(!compiled.system_prompt.contains("[Recalled Memories]"));
         assert!(!compiled.system_prompt.contains("北境天文台"));
 
-        let contract_idx = compiled
-            .system_prompt
-            .find("### 跨模型一致性契约")
-            .unwrap();
+        let contract_idx = compiled.system_prompt.find("### 跨模型一致性契约").unwrap();
         let tuning_idx = compiled
             .system_prompt
             .find("### 模型专属微调指令（deepseek-chat）")
             .unwrap();
-        let persona_idx = compiled
-            .system_prompt
-            .find("### 角色设定（白露）")
-            .unwrap();
+        let persona_idx = compiled.system_prompt.find("### 角色设定（白露）").unwrap();
         assert!(contract_idx < tuning_idx);
         assert!(tuning_idx < persona_idx);
 
@@ -854,15 +1225,19 @@ mod tests {
         assert_eq!(compiled_no_user.cache_mode, CacheActivityMode::Cold);
         assert_eq!(compiled_no_user.messages.len(), 4);
         assert!(compiled_no_user.messages[2].content.contains("观测日志"));
-        assert!(compiled_no_user.messages[3].content.contains("[Depth-1 人设锚点]"));
+        assert!(compiled_no_user.messages[3]
+            .content
+            .contains("[Depth-1 人设锚点]"));
 
         // Verify Gemini payload keeps dynamic_context in contents and does not create cachedContent
         let gemini_payload = build_gemini_payload(&compiled, true);
         assert!(gemini_payload.get("cachedContent").is_none());
         let contents = gemini_payload["contents"].as_array().unwrap();
-        assert!(contents
-            .iter()
-            .any(|c| c["role"] == "user" && c["parts"][0]["text"].as_str().unwrap().contains("昨夜约定在屋顶观星")));
+        assert!(contents.iter().any(|c| c["role"] == "user"
+            && c["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("昨夜约定在屋顶观星")));
     }
 
     #[test]
@@ -1027,7 +1402,11 @@ mod tests {
                     calls: calls_a.clone(),
                     behavior: beh_a,
                 }),
-                registry.get_or_create(&cfg1.id, &cfg1.model, cfg1.effective_rate_limit(&cfg1.model)),
+                registry.get_or_create(
+                    &cfg1.id,
+                    &cfg1.model,
+                    cfg1.effective_rate_limit(&cfg1.model),
+                ),
             );
             let e2 = RouterEntry::with_rate_limiter(
                 cfg2.clone(),
@@ -1037,7 +1416,11 @@ mod tests {
                     calls: calls_b.clone(),
                     behavior: MockBehavior::Success(vec!["from-b"]),
                 }),
-                registry.get_or_create(&cfg2.id, &cfg2.model, cfg2.effective_rate_limit(&cfg2.model)),
+                registry.get_or_create(
+                    &cfg2.id,
+                    &cfg2.model,
+                    cfg2.effective_rate_limit(&cfg2.model),
+                ),
             );
             FailoverRouter::new(vec![e1, e2])
         };
@@ -1120,5 +1503,352 @@ mod tests {
         assert_eq!(second.model_used.as_deref(), Some("m-cool"));
         assert_eq!(hot_calls.load(Ordering::SeqCst), 1);
         assert_eq!(cool_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn sticker_tool_chain_keeps_interleaved_text_duplicate_stickers_and_usage() {
+        let first = tool_turn(
+            vec![
+                ChatToolTurnPart::Text("前文。".into()),
+                ChatToolTurnPart::ToolCall(ChatToolCall {
+                    id: None,
+                    name: "send_sticker".into(),
+                    arguments: json!({ "sticker_id": "happy-cat" }),
+                }),
+                ChatToolTurnPart::Text("中间。".into()),
+                ChatToolTurnPart::ToolCall(ChatToolCall {
+                    id: None,
+                    name: "send_sticker".into(),
+                    arguments: json!({ "sticker_id": "happy-cat" }),
+                }),
+                ChatToolTurnPart::Text("后文。".into()),
+                ChatToolTurnPart::Text("模型伪写 [[sticker:happy-cat]]。".into()),
+            ],
+            TokenUsage::new(10, 2),
+        );
+        let second = tool_turn(
+            vec![ChatToolTurnPart::Text("续写。".into())],
+            TokenUsage::new(20, 3),
+        );
+        let (router, provider) = tool_router(vec![Ok(first), Ok(second)]);
+
+        let completion = router.complete_chat(&sample_request()).await.unwrap();
+        assert_eq!(
+            completion.content,
+            "前文。[[sticker:happy-cat]]中间。[[sticker:happy-cat]]后文。模型伪写 ［［sticker:happy-cat]]。续写。"
+        );
+        assert_eq!(
+            completion.token_usage,
+            Some(TokenUsage {
+                prompt_tokens: 30,
+                completion_tokens: 5,
+                cached_tokens: None,
+                cache_write_tokens: None,
+            })
+        );
+        assert_eq!(provider.tool_names_seen.lock().unwrap()[0].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn handwritten_markers_split_across_parts_and_rounds_are_neutralized() {
+        let first = tool_turn(
+            vec![
+                ChatToolTurnPart::Text("前 [[sti".into()),
+                ChatToolTurnPart::ToolCall(ChatToolCall {
+                    id: Some("search-1".into()),
+                    name: "search_stickers".into(),
+                    arguments: json!({ "query": "开心" }),
+                }),
+                ChatToolTurnPart::Text("cker:fake]] 中".into()),
+            ],
+            TokenUsage::new(2, 1),
+        );
+        let second = tool_turn(
+            vec![
+                ChatToolTurnPart::Text(" 后 [[sticker:".into()),
+                ChatToolTurnPart::ToolCall(ChatToolCall {
+                    id: Some("send-1".into()),
+                    name: "send_sticker".into(),
+                    arguments: json!({ "sticker_id": "happy-cat" }),
+                }),
+                ChatToolTurnPart::Text(" 尾。继续 [[stic".into()),
+            ],
+            TokenUsage::new(2, 1),
+        );
+        let third = tool_turn(
+            vec![ChatToolTurnPart::Text("ker:tail]] 完。".into())],
+            TokenUsage::new(2, 1),
+        );
+        let (router, _) = tool_router(vec![Ok(first), Ok(second), Ok(third)]);
+
+        let completion = router.complete_chat(&sample_request()).await.unwrap();
+        assert_eq!(
+            completion.content,
+            "前 ［［sticker:fake]] 中 后 ［［sticker:[[sticker:happy-cat]] 尾。继续 ［［sticker:tail]] 完。"
+        );
+        assert_eq!(completion.content.matches("[[sticker:").count(), 1);
+        assert!(completion.content.contains("[[sticker:happy-cat]]"));
+    }
+
+    #[tokio::test]
+    async fn failed_sticker_round_fails_over_without_leaking_buffered_marker() {
+        let failed_first = tool_turn(
+            vec![
+                ChatToolTurnPart::Text("不应出现的前文。".into()),
+                ChatToolTurnPart::ToolCall(ChatToolCall {
+                    id: Some("call-1".into()),
+                    name: "send_sticker".into(),
+                    arguments: json!({ "sticker_id": "happy-cat" }),
+                }),
+            ],
+            TokenUsage::new(5, 1),
+        );
+        let failed_provider = Arc::new(ToolMockProvider {
+            id: "failed".into(),
+            model: "failed-model".into(),
+            turns: Mutex::new(
+                vec![
+                    Ok(failed_first),
+                    Err(CoreError::HttpStatus {
+                        status: 503,
+                        message: "upstream unavailable".into(),
+                    }),
+                ]
+                .into(),
+            ),
+            tool_names_seen: Mutex::new(Vec::new()),
+        });
+        let backup_turns = vec![Ok(tool_turn(
+            vec![ChatToolTurnPart::Text("备用回复。".into())],
+            TokenUsage::new(7, 2),
+        ))];
+        let (backup_router, _) = tool_router(backup_turns);
+        let backup_entry = backup_router.entries[0].clone();
+        let router = FailoverRouter::new(vec![
+            RouterEntry::new(provider_cfg("failed", 1, 60, 100_000), failed_provider),
+            backup_entry,
+        ])
+        .with_chat_stickers(sticker_catalog());
+
+        let completion = router.complete_chat(&sample_request()).await.unwrap();
+        assert_eq!(completion.content, "备用回复。");
+        assert_eq!(completion.token_usage, Some(TokenUsage::new(7, 2)));
+    }
+
+    #[tokio::test]
+    async fn sticker_tool_round_limit_forces_a_final_no_tool_turn() {
+        let mut turns = Vec::new();
+        for index in 0..MAX_STICKER_TOOL_ROUNDS {
+            turns.push(Ok(tool_turn(
+                vec![ChatToolTurnPart::ToolCall(ChatToolCall {
+                    id: Some(format!("call-{index}")),
+                    name: "search_stickers".into(),
+                    arguments: json!({ "query": "开心" }),
+                })],
+                TokenUsage::new(1, 1),
+            )));
+        }
+        turns.push(Ok(tool_turn(
+            vec![ChatToolTurnPart::Text("最终回复。".into())],
+            TokenUsage::new(1, 1),
+        )));
+        let (router, provider) = tool_router(turns);
+
+        let completion = router.complete_chat(&sample_request()).await.unwrap();
+        assert_eq!(completion.content, "最终回复。");
+        let seen = provider.tool_names_seen.lock().unwrap();
+        assert_eq!(seen.len(), MAX_STICKER_TOOL_ROUNDS + 1);
+        assert!(seen.last().is_some_and(Vec::is_empty));
+        assert_eq!(
+            completion.token_usage,
+            Some(TokenUsage::new(
+                (MAX_STICKER_TOOL_ROUNDS + 1) as u32,
+                (MAX_STICKER_TOOL_ROUNDS + 1) as u32
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn sticker_tool_path_skips_unsupported_candidates() {
+        let unsupported_calls = Arc::new(AtomicUsize::new(0));
+        let unsupported = RouterEntry::new(
+            provider_cfg("unsupported", 1, 60, 100_000),
+            Arc::new(MockProvider {
+                id: "unsupported".into(),
+                model: "text-only".into(),
+                calls: unsupported_calls.clone(),
+                behavior: MockBehavior::Success(vec!["[[sticker:happy-cat]]"]),
+            }),
+        );
+        let (capable_router, _) = tool_router(vec![Ok(tool_turn(
+            vec![ChatToolTurnPart::Text("支持工具的回复。".into())],
+            TokenUsage::new(4, 2),
+        ))]);
+        let router = FailoverRouter::new(vec![unsupported, capable_router.entries[0].clone()])
+            .with_chat_stickers(sticker_catalog());
+
+        let completion = router.complete_chat(&sample_request()).await.unwrap();
+        assert_eq!(completion.content, "支持工具的回复。");
+        assert_eq!(unsupported_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sticker_tool_path_reports_when_no_candidate_supports_tools() {
+        let unsupported_calls = Arc::new(AtomicUsize::new(0));
+        let router = FailoverRouter::new(vec![RouterEntry::new(
+            provider_cfg("unsupported", 1, 60, 100_000),
+            Arc::new(MockProvider {
+                id: "unsupported".into(),
+                model: "text-only".into(),
+                calls: unsupported_calls.clone(),
+                behavior: MockBehavior::Success(vec!["[[sticker:happy-cat]]"]),
+            }),
+        )])
+        .with_chat_stickers(sticker_catalog());
+
+        let error = router.complete_chat(&sample_request()).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("no configured provider supports native tool calls"));
+        assert_eq!(unsupported_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn model_level_unsupported_tools_tries_next_capable_candidate() {
+        let rejected = Arc::new(ToolMockProvider {
+            id: "rejected".into(),
+            model: "limited-tools".into(),
+            turns: Mutex::new(
+                vec![Err(CoreError::HttpStatus {
+                    status: 400,
+                    message: "tools are not supported by this model".into(),
+                })]
+                .into(),
+            ),
+            tool_names_seen: Mutex::new(Vec::new()),
+        });
+        let (capable_router, _) = tool_router(vec![Ok(tool_turn(
+            vec![ChatToolTurnPart::Text("能力回退成功。".into())],
+            TokenUsage::new(3, 2),
+        ))]);
+        let router = FailoverRouter::new(vec![
+            RouterEntry::new(provider_cfg("rejected", 1, 60, 100_000), rejected.clone()),
+            capable_router.entries[0].clone(),
+        ])
+        .with_chat_stickers(sticker_catalog());
+
+        let completion = router.complete_chat(&sample_request()).await.unwrap();
+        assert_eq!(completion.content, "能力回退成功。");
+        assert_eq!(rejected.tool_names_seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_tool_http_round_consumes_rate_limit() {
+        let provider = Arc::new(ToolMockProvider {
+            id: "limited".into(),
+            model: "limited-model".into(),
+            turns: Mutex::new(
+                vec![
+                    Ok(tool_turn(
+                        vec![ChatToolTurnPart::ToolCall(ChatToolCall {
+                            id: Some("call-1".into()),
+                            name: "search_stickers".into(),
+                            arguments: json!({ "query": "开心" }),
+                        })],
+                        TokenUsage::new(1, 1),
+                    )),
+                    Ok(tool_turn(
+                        vec![ChatToolTurnPart::Text("不应发到第二轮。".into())],
+                        TokenUsage::new(1, 1),
+                    )),
+                ]
+                .into(),
+            ),
+            tool_names_seen: Mutex::new(Vec::new()),
+        });
+        let router = FailoverRouter::new(vec![RouterEntry::new(
+            provider_cfg("limited", 1, 1, 100_000),
+            provider.clone(),
+        )])
+        .with_chat_stickers(sticker_catalog());
+
+        let error = router.complete_chat(&sample_request()).await.unwrap_err();
+        assert!(matches!(error, CoreError::RateLimited(_)));
+        assert_eq!(provider.tool_names_seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mid_chain_429_activates_cooldown_for_following_requests() {
+        let failed = Arc::new(ToolMockProvider {
+            id: "hot".into(),
+            model: "hot-tool-model".into(),
+            turns: Mutex::new(
+                vec![
+                    Ok(tool_turn(
+                        vec![ChatToolTurnPart::ToolCall(ChatToolCall {
+                            id: Some("call-1".into()),
+                            name: "search_stickers".into(),
+                            arguments: json!({ "query": "开心" }),
+                        })],
+                        TokenUsage::new(1, 1),
+                    )),
+                    Err(CoreError::HttpStatus {
+                        status: 429,
+                        message: "quota".into(),
+                    }),
+                ]
+                .into(),
+            ),
+            tool_names_seen: Mutex::new(Vec::new()),
+        });
+        let backup = Arc::new(ToolMockProvider {
+            id: "cool".into(),
+            model: "cool-tool-model".into(),
+            turns: Mutex::new(
+                vec![
+                    Ok(tool_turn(
+                        vec![ChatToolTurnPart::Text("第一次备用。".into())],
+                        TokenUsage::new(1, 1),
+                    )),
+                    Ok(tool_turn(
+                        vec![ChatToolTurnPart::Text("第二次备用。".into())],
+                        TokenUsage::new(1, 1),
+                    )),
+                ]
+                .into(),
+            ),
+            tool_names_seen: Mutex::new(Vec::new()),
+        });
+        let registry = RateLimiterRegistry::new();
+        let hot_cfg = provider_cfg("hot", 1, 60, 100_000);
+        let cool_cfg = provider_cfg("cool", 2, 60, 100_000);
+        let router = FailoverRouter::new(vec![
+            RouterEntry::with_rate_limiter(
+                hot_cfg.clone(),
+                failed.clone(),
+                registry.get_or_create(
+                    &hot_cfg.id,
+                    &hot_cfg.model,
+                    hot_cfg.effective_rate_limit(&hot_cfg.model),
+                ),
+            ),
+            RouterEntry::with_rate_limiter(
+                cool_cfg.clone(),
+                backup.clone(),
+                registry.get_or_create(
+                    &cool_cfg.id,
+                    &cool_cfg.model,
+                    cool_cfg.effective_rate_limit(&cool_cfg.model),
+                ),
+            ),
+        ])
+        .with_chat_stickers(sticker_catalog());
+
+        let first = router.complete_chat(&sample_request()).await.unwrap();
+        let second = router.complete_chat(&sample_request()).await.unwrap();
+        assert_eq!(first.content, "第一次备用。");
+        assert_eq!(second.content, "第二次备用。");
+        assert_eq!(failed.tool_names_seen.lock().unwrap().len(), 2);
+        assert_eq!(backup.tool_names_seen.lock().unwrap().len(), 2);
     }
 }

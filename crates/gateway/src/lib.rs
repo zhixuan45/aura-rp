@@ -1,9 +1,11 @@
+mod chat_tools;
 pub mod consistency;
 pub mod gemini;
 pub mod openai;
 pub mod provider;
 pub mod rate_limit;
 pub mod router;
+pub mod sticker_vision;
 mod sse;
 
 pub use consistency::{
@@ -16,6 +18,10 @@ pub use openai::{
     build_openai_payload, build_openai_payload_for_endpoint, parse_openai_sse_line,
     OpenAiCompatProvider,
 };
-pub use provider::{ChatCompletion, ChatProvider, ChatStream};
+pub use provider::{
+    ChatCompletion, ChatProvider, ChatStream, ChatToolCall, ChatToolDefinition, ChatToolExchange,
+    ChatToolResult, ChatToolTurn, ChatToolTurnPart,
+};
 pub use rate_limit::{RateLimitUsageSnapshot, RateLimiter, RateLimiterRegistry};
 pub use router::{FailoverRouter, RouterEntry, DEFAULT_REFUSAL_MARKERS};
+pub use sticker_vision::classify_sticker_image;

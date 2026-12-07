@@ -10,6 +10,7 @@ import {
   Cpu,
   Download,
   Film,
+  FlaskConical,
   FolderOpen,
   HardDrive,
   Info,
@@ -41,9 +42,11 @@ import type {
   ProviderConfig,
   ProviderKind,
   ProviderTestResult,
+  StickerSettings,
   ThemePreference,
 } from '../types/models';
 import { ConsistencyWorkflowPanel } from './ConsistencyWorkflowPanel';
+import { ExperimentalStickersPanel } from './ExperimentalStickersPanel';
 import { getLocalizedAppName } from '../utils/appBrand';
 import { LanSyncPanel } from './LanSyncPanel';
 import { MediaProvidersSection } from './MediaProvidersSection';
@@ -60,6 +63,7 @@ export type SettingsCategory =
   | 'security'
   | 'sync'
   | 'palette'
+  | 'experimental'
   | 'about';
 
 interface SettingsViewProps {
@@ -69,6 +73,9 @@ interface SettingsViewProps {
   mediaProviders: MediaProviderConfig[];
   platform: PlatformInfo | null;
   initialCategory?: SettingsCategory;
+  stickerSettings: StickerSettings;
+  onToggleChatStickers: (enabled: boolean) => Promise<void>;
+  onStickerConfirmed: () => void;
   onSaveProvider: (config: ProviderConfig, apiKey?: string) => Promise<void>;
   onDeleteProvider: (providerId: string) => Promise<void>;
   onMoveProviderPriority: (providerId: string, direction: 'up' | 'down') => Promise<void>;
@@ -94,6 +101,7 @@ const CATEGORIES: Array<{
   { id: 'security', label: '权限与安全', icon: Shield },
   { id: 'sync', label: '多端同步', icon: RefreshCw },
   { id: 'palette', label: '主题调色盘', icon: Palette },
+  { id: 'experimental', label: '实验性功能', icon: FlaskConical },
   { id: 'about', label: `关于 ${getLocalizedAppName()}`, icon: Info },
 ];
 
@@ -141,6 +149,9 @@ export function SettingsView({
   mediaProviders,
   platform,
   initialCategory = 'general',
+  stickerSettings,
+  onToggleChatStickers,
+  onStickerConfirmed,
   onSaveProvider,
   onDeleteProvider,
   onMoveProviderPriority,
@@ -1195,6 +1206,18 @@ export function SettingsView({
                   );
                 })}
               </div>
+            )}
+
+            {/* 实验性功能 */}
+            {activeCategory === 'experimental' && (
+              <ExperimentalStickersPanel
+                providers={providers}
+                stickerSettings={stickerSettings}
+                onToggleChatStickers={onToggleChatStickers}
+                onStickerConfirmed={onStickerConfirmed}
+                onOpenApiSettings={() => setActiveCategory('api')}
+                onShowToast={onShowToast}
+              />
             )}
 
             {/* 关于应用 */}

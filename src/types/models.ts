@@ -61,12 +61,47 @@ export interface MediaAttachment {
   status: MediaStatus;
 }
 
+export interface StickerSettings {
+  chatStickersEnabled: boolean;
+}
+
+export interface StickerClassification {
+  category: string;
+  keywords: string[];
+  description: string;
+}
+
+export interface Sticker extends StickerClassification {
+  id: string;
+  mimeType: string;
+}
+
+export interface ClassifyStickerInput {
+  dataUrl: string;
+  providerId: string;
+  modelId: string;
+}
+
+export interface ConfirmStickerInput extends StickerClassification {
+  dataUrl: string;
+}
+
+export interface ListStickersInput {
+  query?: string;
+  category?: string;
+}
+
+export interface GetStickerImageInput {
+  id: string;
+}
+
 export interface MessageBranch {
   id: string;
   content: string;
   mediaAttachments: MediaAttachment[];
   modelUsed?: string | null;
   tokenUsage?: TokenUsage | null;
+  stickerDescriptions?: Record<string, string>;
   createdAt: number;
 }
 
@@ -94,6 +129,24 @@ export interface CharacterCard {
   userPersona?: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface WorldBookEntry {
+  id: string;
+  title: string;
+  keys: string[];
+  content: string;
+  enabled: boolean;
+  secondaryKeys?: string[];
+  useRegex?: boolean;
+  priority?: number;
+  caseSensitive?: boolean;
+}
+
+export interface WorldBook {
+  id: string;
+  title: string;
+  entries: WorldBookEntry[];
 }
 
 export type MediaProviderKind =
@@ -350,6 +403,7 @@ export interface ModelProfileCalibration {
 }
 
 export interface ModelTuningProfile {
+  historyTokenBudget?: number;
   modelKey: string;
   templateId: string;
   customPrompt: string;

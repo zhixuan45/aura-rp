@@ -6,7 +6,7 @@ use mellowlight_core_types::{
     CharacterCard, CoreError, CoreResult, MediaAttachment, MediaCapability, MediaKind,
     MediaProviderConfig, MediaProviderKind, MediaStatus, MemoryBudgetStats, MemoryEntry,
     MemoryTier, Message, MessageBranch, MessageRole, ModelRateLimitConfig, ProviderConfig,
-    ProviderKind, Session, LONG_TERM_MEMORY_MAX_BYTES, SHORT_TERM_MEMORY_MAX_BYTES,
+    ProviderKind, Session, WorldBook, LONG_TERM_MEMORY_MAX_BYTES, SHORT_TERM_MEMORY_MAX_BYTES,
 };
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
@@ -18,7 +18,13 @@ pub struct Database {
     pool: SqlitePool,
 }
 
-fn map_sqlx(err: sqlx::Error) -> CoreError {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldBookRecord {
+    pub book: WorldBook,
+    pub updated_at: i64,
+}
+
+pub(crate) fn map_sqlx(err: sqlx::Error) -> CoreError {
     CoreError::Storage(err.to_string())
 }
 
@@ -287,6 +293,90 @@ async fn upsert_memory_tx(tx: &mut Transaction<'_, Sqlite>, entry: &MemoryEntry)
     Ok(())
 }
 
+async fn upsert_character_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    card: &CharacterCard,
+) -> CoreResult<()> {
+    let appearance_json = serde_json::to_string(&card.appearance_tags)?;
+    let ref_images_json = serde_json::to_string(&card.reference_images)?;
+    let world_info_json = serde_json::to_string(&card.world_info_ids)?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO characters (
+            id, name, avatar, tagline, system_prompt, low_tier_prompt, first_message,
+            appearance_tags_json, reference_images_json, world_info_ids_json,
+            user_persona_name, user_persona, created_at, updated_at
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            avatar = excluded.avatar,
+            tagline = excluded.tagline,
+            system_prompt = excluded.system_prompt,
+            low_tier_prompt = excluded.low_tier_prompt,
+            first_message = excluded.first_message,
+            appearance_tags_json = excluded.appearance_tags_json,
+            reference_images_json = excluded.reference_images_json,
+            world_info_ids_json = excluded.world_info_ids_json,
+            user_persona_name = excluded.user_persona_name,
+            user_persona = excluded.user_persona,
+            updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&card.id)
+    .bind(&card.name)
+    .bind(&card.avatar)
+    .bind(&card.tagline)
+    .bind(&card.system_prompt)
+    .bind(&card.low_tier_prompt)
+    .bind(&card.first_message)
+    .bind(&appearance_json)
+    .bind(&ref_images_json)
+    .bind(&world_info_json)
+    .bind(&card.user_persona_name)
+    .bind(&card.user_persona)
+    .bind(card.created_at)
+    .bind(card.updated_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx)?;
+
+    Ok(())
+}
+
+async fn upsert_world_book_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    book: &WorldBook,
+    updated_at: i64,
+) -> CoreResult<()> {
+    let entries_json = serde_json::to_string(&book.entries)?;
+    sqlx::query(
+        r#"
+        INSERT INTO world_books (id, title, entries_json, updated_at)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            entries_json = excluded.entries_json,
+            updated_at = CASE
+                WHEN world_books.title <> excluded.title
+                    OR world_books.entries_json <> excluded.entries_json
+                THEN excluded.updated_at
+                ELSE world_books.updated_at
+            END
+        "#,
+    )
+    .bind(&book.id)
+    .bind(&book.title)
+    .bind(&entries_json)
+    .bind(updated_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx)?;
+
+    Ok(())
+}
+
 impl Database {
     pub async fn connect(database_url: &str) -> CoreResult<Self> {
         let is_memory = database_url == "sqlite::memory:" || database_url.contains(":memory:");
@@ -310,6 +400,7 @@ impl Database {
 
         let db = Self { pool };
         db.init_schema().await?;
+        db.init_sticker_schema().await?;
         Ok(db)
     }
 
@@ -347,6 +438,14 @@ impl Database {
                 last_message_preview TEXT NOT NULL DEFAULT '',
                 user_persona_name TEXT NOT NULL DEFAULT '',
                 user_persona TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS world_books (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                entries_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             )
             "#,
@@ -580,52 +679,122 @@ impl Database {
     }
 
     pub async fn upsert_character(&self, card: &CharacterCard) -> CoreResult<CharacterCard> {
-        let appearance_json = serde_json::to_string(&card.appearance_tags)?;
-        let ref_images_json = serde_json::to_string(&card.reference_images)?;
-        let world_info_json = serde_json::to_string(&card.world_info_ids)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        upsert_character_tx(&mut tx, card).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(card.clone())
+    }
 
-        sqlx::query(
+    pub async fn upsert_character_with_world_books(
+        &self,
+        card: &CharacterCard,
+        world_books: Option<&[WorldBook]>,
+    ) -> CoreResult<CharacterCard> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        if let Some(books) = world_books {
+            for book in books {
+                upsert_world_book_tx(&mut tx, book, card.updated_at).await?;
+            }
+        }
+        upsert_character_tx(&mut tx, card).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(card.clone())
+    }
+
+    pub async fn list_world_books(&self) -> CoreResult<Vec<WorldBook>> {
+        Ok(self
+            .list_world_book_records()
+            .await?
+            .into_iter()
+            .map(|record| record.book)
+            .collect())
+    }
+
+    pub async fn list_world_book_records(&self) -> CoreResult<Vec<WorldBookRecord>> {
+        let rows = sqlx::query(
             r#"
-            INSERT INTO characters (
-                id, name, avatar, tagline, system_prompt, low_tier_prompt, first_message,
-                appearance_tags_json, reference_images_json, world_info_ids_json,
-                user_persona_name, user_persona, created_at, updated_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                avatar = excluded.avatar,
-                tagline = excluded.tagline,
-                system_prompt = excluded.system_prompt,
-                low_tier_prompt = excluded.low_tier_prompt,
-                first_message = excluded.first_message,
-                appearance_tags_json = excluded.appearance_tags_json,
-                reference_images_json = excluded.reference_images_json,
-                world_info_ids_json = excluded.world_info_ids_json,
-                user_persona_name = excluded.user_persona_name,
-                user_persona = excluded.user_persona,
-                updated_at = excluded.updated_at
+            SELECT id, title, entries_json, updated_at
+            FROM world_books
+            ORDER BY title ASC, id ASC
             "#,
         )
-        .bind(&card.id)
-        .bind(&card.name)
-        .bind(&card.avatar)
-        .bind(&card.tagline)
-        .bind(&card.system_prompt)
-        .bind(&card.low_tier_prompt)
-        .bind(&card.first_message)
-        .bind(&appearance_json)
-        .bind(&ref_images_json)
-        .bind(&world_info_json)
-        .bind(&card.user_persona_name)
-        .bind(&card.user_persona)
-        .bind(card.created_at)
-        .bind(card.updated_at)
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
 
-        Ok(card.clone())
+        rows.into_iter()
+            .map(|row| {
+                let entries_json: String = row.try_get("entries_json").map_err(map_sqlx)?;
+                Ok(WorldBookRecord {
+                    book: WorldBook {
+                        id: row.try_get("id").map_err(map_sqlx)?,
+                        title: row.try_get("title").map_err(map_sqlx)?,
+                        entries: serde_json::from_str(&entries_json)?,
+                    },
+                    updated_at: row.try_get("updated_at").map_err(map_sqlx)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn get_world_books_by_ids(&self, ids: &[String]) -> CoreResult<Vec<WorldBook>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ids_json = serde_json::to_string(ids)?;
+        let rows = sqlx::query(
+            r#"
+            SELECT world_books.id, world_books.title, world_books.entries_json
+            FROM json_each(?1) AS requested
+            JOIN world_books ON world_books.id = CAST(requested.value AS TEXT)
+            WHERE requested.type = 'text'
+            GROUP BY requested.value, world_books.id, world_books.title, world_books.entries_json
+            ORDER BY MIN(CAST(requested.key AS INTEGER))
+            "#,
+        )
+        .bind(ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.into_iter()
+            .map(|row| {
+                let entries_json: String = row.try_get("entries_json").map_err(map_sqlx)?;
+                Ok(WorldBook {
+                    id: row.try_get("id").map_err(map_sqlx)?,
+                    title: row.try_get("title").map_err(map_sqlx)?,
+                    entries: serde_json::from_str(&entries_json)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn upsert_world_book_if_newer(
+        &self,
+        book: &WorldBook,
+        updated_at: i64,
+    ) -> CoreResult<bool> {
+        let entries_json = serde_json::to_string(&book.entries)?;
+        let result = sqlx::query(
+            r#"
+            INSERT INTO world_books (id, title, entries_json, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                entries_json = excluded.entries_json,
+                updated_at = excluded.updated_at
+            WHERE excluded.updated_at > world_books.updated_at
+            "#,
+        )
+        .bind(&book.id)
+        .bind(&book.title)
+        .bind(&entries_json)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(result.rows_affected() > 0)
     }
 
     pub async fn list_sessions(&self) -> CoreResult<Vec<Session>> {
@@ -954,32 +1123,57 @@ impl Database {
         branch_index: Option<usize>,
         new_content: &str,
     ) -> CoreResult<Message> {
-        let mut msg = self
+        self.edit_message_branch_with_stickers(message_id, branch_index, new_content, |branch| {
+            Ok(branch.sticker_descriptions.clone())
+        })
+        .await
+    }
+
+    pub async fn edit_message_branch_with_stickers(
+        &self,
+        message_id: &str,
+        branch_index: Option<usize>,
+        new_content: &str,
+        descriptions: impl FnOnce(
+            &MessageBranch,
+        ) -> CoreResult<std::collections::BTreeMap<String, String>>,
+    ) -> CoreResult<Message> {
+        let msg = self
             .get_message(message_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("message {message_id}")))?;
-
         let idx = branch_index.unwrap_or(msg.active_branch);
-        let branch = msg.branches.get_mut(idx).ok_or_else(|| {
-            CoreError::InvalidInput(format!("branch_index {idx} out of bounds"))
-        })?;
-        branch.content = new_content.to_string();
-
-        let branches_json = serde_json::to_string(&msg.branches)?;
-        sqlx::query(
-            r#"
-            UPDATE messages
-            SET branches_json = ?1
-            WHERE id = ?2
-            "#,
+        let branch = msg
+            .branches
+            .get(idx)
+            .ok_or_else(|| CoreError::InvalidInput(format!("branch_index {idx} out of bounds")))?;
+        let snapshots = descriptions(branch)?;
+        // Update only the edited fields. Concurrent regeneration/attachment writes on other
+        // branches must not be discarded; a changed edit target should be reloaded by the caller.
+        let updated = sqlx::query(
+            r#"UPDATE messages SET branches_json = json_set(branches_json, ?1, ?2, ?3, json(?4))
+               WHERE id = ?5 AND json_extract(branches_json, ?6) = ?7
+               AND json_extract(branches_json, ?1) = ?8 AND (?9 OR active_branch = ?10)"#,
         )
-        .bind(&branches_json)
+        .bind(format!("$[{idx}].content"))
+        .bind(new_content)
+        .bind(format!("$[{idx}].stickerDescriptions"))
+        .bind(serde_json::to_string(&snapshots)?)
         .bind(message_id)
+        .bind(format!("$[{idx}].id"))
+        .bind(&branch.id)
+        .bind(&branch.content)
+        .bind(branch_index.is_some())
+        .bind(idx as i64)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;
-
-        Ok(msg)
+        if updated.rows_affected() == 0 {
+            return Err(CoreError::InvalidInput("消息已更改，请刷新后重试".into()));
+        }
+        self.get_message(message_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("message {message_id}")))
     }
 
     pub async fn append_message_branch(
@@ -987,31 +1181,23 @@ impl Database {
         message_id: &str,
         branch: MessageBranch,
     ) -> CoreResult<Message> {
-        let mut msg = self
-            .get_message(message_id)
-            .await?
-            .ok_or_else(|| CoreError::NotFound(format!("message {message_id}")))?;
-
-        msg.branches.push(branch);
-        msg.active_branch = msg.branches.len() - 1;
-
-        let branches_json = serde_json::to_string(&msg.branches)?;
-        sqlx::query(
-            r#"
-            UPDATE messages
-            SET branches_json = ?1,
-                active_branch = ?2
-            WHERE id = ?3
-            "#,
+        let updated = sqlx::query(
+            r#"UPDATE messages
+               SET branches_json = json_insert(branches_json, '$[#]', json(?1)),
+                   active_branch = json_array_length(branches_json)
+               WHERE id = ?2"#,
         )
-        .bind(&branches_json)
-        .bind(msg.active_branch as i64)
+        .bind(serde_json::to_string(&branch)?)
         .bind(message_id)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx)?;
-
-        Ok(msg)
+        if updated.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("message {message_id}")));
+        }
+        self.get_message(message_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("message {message_id}")))
     }
 
     pub async fn delete_message(&self, message_id: &str) -> CoreResult<()> {
@@ -1560,6 +1746,7 @@ mod tests {
             role: MessageRole::Assistant,
             branches: vec![
                 MessageBranch {
+                    sticker_descriptions: Default::default(),
                     id: "b0".into(),
                     content: "Branch zero".into(),
                     media_attachments: vec![],
@@ -1568,6 +1755,7 @@ mod tests {
                     created_at: 1002,
                 },
                 MessageBranch {
+                    sticker_descriptions: Default::default(),
                     id: "b1".into(),
                     content: "Branch one".into(),
                     media_attachments: vec![],
@@ -1630,6 +1818,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn world_books_keep_association_order_and_per_book_timestamps() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let alpha = WorldBook {
+            id: "book-alpha".into(),
+            title: "Alpha".into(),
+            entries: vec![mellowlight_core_types::WorldBookEntry {
+                id: "entry-alpha".into(),
+                title: "Alpha Entry".into(),
+                keys: vec!["alpha".into()],
+                content: "Alpha content".into(),
+                enabled: true,
+                secondary_keys: None,
+                use_regex: Some(false),
+                priority: Some(1),
+                case_sensitive: Some(false),
+            }],
+        };
+        let beta = WorldBook {
+            id: "book-beta".into(),
+            title: "Beta".into(),
+            entries: vec![],
+        };
+        let mut card = CharacterCard {
+            id: "char-books".into(),
+            name: "Book Keeper".into(),
+            avatar: String::new(),
+            tagline: String::new(),
+            system_prompt: String::new(),
+            low_tier_prompt: String::new(),
+            first_message: String::new(),
+            appearance_tags: vec![],
+            reference_images: vec![],
+            world_info_ids: vec![
+                beta.id.clone(),
+                alpha.id.clone(),
+                beta.id.clone(),
+                "missing".into(),
+            ],
+            user_persona_name: String::new(),
+            user_persona: String::new(),
+            created_at: 100,
+            updated_at: 200,
+        };
+
+        db.upsert_character_with_world_books(&card, Some(&[alpha.clone(), beta.clone()]))
+            .await
+            .unwrap();
+        let associated = db
+            .get_world_books_by_ids(&card.world_info_ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            associated.iter().map(|book| book.id.as_str()).collect::<Vec<_>>(),
+            vec!["book-beta", "book-alpha"]
+        );
+
+        card.updated_at = 300;
+        let updated_alpha = WorldBook {
+            title: "Alpha Revised".into(),
+            ..alpha.clone()
+        };
+        db.upsert_character_with_world_books(&card, Some(&[updated_alpha]))
+            .await
+            .unwrap();
+        let records = db.list_world_book_records().await.unwrap();
+        let alpha_record = records
+            .iter()
+            .find(|record| record.book.id == "book-alpha")
+            .unwrap();
+        let beta_record = records
+            .iter()
+            .find(|record| record.book.id == "book-beta")
+            .unwrap();
+        assert_eq!(alpha_record.updated_at, 300);
+        assert_eq!(alpha_record.book.title, "Alpha Revised");
+        assert_eq!(beta_record.updated_at, 200);
+
+        let shared_card = CharacterCard {
+            id: "char-shared".into(),
+            world_info_ids: vec!["book-alpha".into()],
+            created_at: 350,
+            updated_at: 350,
+            ..card.clone()
+        };
+        db.upsert_character(&shared_card).await.unwrap();
+        assert_eq!(db.list_world_books().await.unwrap().len(), 2);
+
+        card.updated_at = 400;
+        card.world_info_ids.clear();
+        db.upsert_character_with_world_books(&card, None)
+            .await
+            .unwrap();
+        assert!(db
+            .get_world_books_by_ids(&card.world_info_ids)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.list_world_books().await.unwrap().len(), 2);
+
+        let old_card = CharacterCard {
+            id: "char-legacy".into(),
+            name: "Legacy".into(),
+            avatar: String::new(),
+            tagline: String::new(),
+            system_prompt: String::new(),
+            low_tier_prompt: String::new(),
+            first_message: String::new(),
+            appearance_tags: vec![],
+            reference_images: vec![],
+            world_info_ids: vec!["legacy-entry-id".into()],
+            user_persona_name: String::new(),
+            user_persona: String::new(),
+            created_at: 1,
+            updated_at: 2,
+        };
+        db.upsert_character(&old_card).await.unwrap();
+        let loaded = db.get_character("char-legacy").await.unwrap().unwrap();
+        assert_eq!(loaded.world_info_ids, vec!["legacy-entry-id"]);
+        assert!(db
+            .get_world_books_by_ids(&loaded.world_info_ids)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn edit_append_branch_and_deletes_work_cleanly() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
 
@@ -1669,6 +1983,7 @@ mod tests {
             session_id: "s-del".into(),
             role: MessageRole::Assistant,
             branches: vec![MessageBranch {
+                sticker_descriptions: Default::default(),
                 id: "b0".into(),
                 content: "Initial text".into(),
                 media_attachments: vec![],
@@ -1684,6 +1999,7 @@ mod tests {
             session_id: "s-del".into(),
             role: MessageRole::User,
             branches: vec![MessageBranch {
+                sticker_descriptions: Default::default(),
                 id: "b2".into(),
                 content: "To delete individually".into(),
                 media_attachments: vec![],
@@ -1707,6 +2023,7 @@ mod tests {
             .append_message_branch(
                 "m-1",
                 MessageBranch {
+                    sticker_descriptions: Default::default(),
                     id: "b1".into(),
                     content: "Regenerated branch one".into(),
                     media_attachments: vec![],

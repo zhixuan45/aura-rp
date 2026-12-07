@@ -514,7 +514,7 @@ fn active_message_content(msg: &Message) -> String {
     msg.branches
         .get(msg.active_branch)
         .or_else(|| msg.branches.first())
-        .map(|b| b.content.clone())
+        .map(|b| crate::inline_stickers::model_message_content(b).into_owned())
         .unwrap_or_default()
 }
 
@@ -874,6 +874,7 @@ mod tests {
             session_id: "s1".into(),
             role,
             branches: vec![MessageBranch {
+                sticker_descriptions: Default::default(),
                 id: format!("b-{id}"),
                 content: content.into(),
                 media_attachments: vec![],

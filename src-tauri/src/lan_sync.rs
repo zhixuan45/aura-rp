@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use mellowlight_core_types::{
-    CharacterCard, CoreError, CoreResult, MemoryEntry, Message, MessageBranch, Session,
+    CharacterCard, CoreError, CoreResult, MemoryEntry, Message, MessageBranch, Session, WorldBook,
 };
 use mellowlight_storage::Database;
 use mellowlight_sync_engine::{
@@ -34,10 +34,19 @@ struct LanDiscoveryBeacon {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDataBundle {
+    #[serde(default)]
+    pub world_books: Vec<SyncedWorldBook>,
     pub characters: Vec<CharacterCard>,
     pub sessions: Vec<Session>,
     pub messages: Vec<Message>,
     pub memories: Vec<MemoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedWorldBook {
+    pub book: WorldBook,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,11 +485,12 @@ impl LanSyncService {
             _ => return Err(CoreError::Sync("对端返回了意外的同步响应".into())),
         };
 
-        let (chars_m, sess_m, msgs_m, mems_m) = self.merge_bundle(remote_bundle).await?;
+        let (books_m, chars_m, sess_m, msgs_m, mems_m) =
+            self.merge_bundle(remote_bundle).await?;
         let synced_at = now_ms();
         let summary = format!(
-            "已同步：角色 {} · 会话 {} · 消息 {} · 记忆 {}",
-            chars_m, sess_m, msgs_m, mems_m
+            "已同步：世界书 {} · 角色 {} · 会话 {} · 消息 {} · 记忆 {}",
+            books_m, chars_m, sess_m, msgs_m, mems_m
         );
 
         {
@@ -515,7 +525,19 @@ impl LanSyncService {
             memories.extend(self.db.list_memories(&sess.id, None).await?);
         }
 
+        let world_books = self
+            .db
+            .list_world_book_records()
+            .await?
+            .into_iter()
+            .map(|record| SyncedWorldBook {
+                book: record.book,
+                updated_at: record.updated_at,
+            })
+            .collect();
+
         Ok(SyncDataBundle {
+            world_books,
             characters,
             sessions,
             messages,
@@ -526,11 +548,22 @@ impl LanSyncService {
     async fn merge_bundle(
         &self,
         bundle: SyncDataBundle,
-    ) -> CoreResult<(usize, usize, usize, usize)> {
+    ) -> CoreResult<(usize, usize, usize, usize, usize)> {
+        let mut books_merged = 0;
         let mut chars_merged = 0;
         let mut sess_merged = 0;
         let mut msgs_merged = 0;
         let mut mems_merged = 0;
+
+        for record in bundle.world_books {
+            if self
+                .db
+                .upsert_world_book_if_newer(&record.book, record.updated_at)
+                .await?
+            {
+                books_merged += 1;
+            }
+        }
 
         for card in bundle.characters {
             let should_write = match self.db.get_character(&card.id).await? {
@@ -598,7 +631,13 @@ impl LanSyncService {
             }
         }
 
-        Ok((chars_merged, sess_merged, msgs_merged, mems_merged))
+        Ok((
+            books_merged,
+            chars_merged,
+            sess_merged,
+            msgs_merged,
+            mems_merged,
+        ))
     }
 
     async fn send_rpc(
@@ -795,10 +834,10 @@ impl LanSyncService {
                 };
 
                 match self.merge_bundle(bundle).await {
-                    Ok((chars_m, sess_m, msgs_m, mems_m)) => {
+                    Ok((books_m, chars_m, sess_m, msgs_m, mems_m)) => {
                         let summary = format!(
-                            "收到同步：角色 {} · 会话 {} · 消息 {} · 记忆 {}",
-                            chars_m, sess_m, msgs_m, mems_m
+                            "收到同步：世界书 {} · 角色 {} · 会话 {} · 消息 {} · 记忆 {}",
+                            books_m, chars_m, sess_m, msgs_m, mems_m
                         );
                         if let Ok(mut guard) = self.manager.write() {
                             guard.mark_synced(&device_id, now_ms(), summary);
@@ -923,5 +962,33 @@ impl LanSyncService {
                 let _ = self.sync_with_peer(peer.device_id).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_sync_bundle_defaults_missing_world_books() {
+        let bundle: SyncDataBundle = serde_json::from_str(
+            r#"{"characters":[],"sessions":[],"messages":[],"memories":[]}"#,
+        )
+        .unwrap();
+        assert!(bundle.world_books.is_empty());
+    }
+
+    #[test]
+    fn synced_world_book_serializes_its_own_timestamp() {
+        let record = SyncedWorldBook {
+            book: WorldBook {
+                id: "book-1".into(),
+                title: "Lore".into(),
+                entries: vec![],
+            },
+            updated_at: 42,
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(json.contains("\"updatedAt\":42"));
     }
 }

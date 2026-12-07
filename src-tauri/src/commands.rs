@@ -6,8 +6,9 @@ use mellowlight_context_engine::{
     build_short_term_distill_prompt, build_user_persona_prompt, distill_messages_fallback,
     parse_character_agent_json_with_model, parse_distill_result, parse_low_tier_guide_result,
     parse_model_tuning_result, parse_user_persona_json, promote_and_prune_memories,
-    ContextAssembler,
+    world_info_entries_from_book, ContextAssembler,
 };
+use mellowlight_context_engine::inline_stickers::{model_message_content, snapshot_stickers};
 use mellowlight_core_types::{
     AutoTuneModelRequest, AutoTuneModelResult, CacheActivityMode, CharacterCard,
     CharacterDraftRequest, CharacterDraftResult, ChatMessage, ChatRequest,
@@ -15,7 +16,7 @@ use mellowlight_core_types::{
     MediaProviderConfig, MediaStatus, MemoryBudgetStats, MemoryEntry, MemoryTier, Message,
     MessageBranch, MessageRole, ModelFamily, ModelTier, ModelTierRoutingConfig, PlatformInfo,
     ProviderConfig, ProviderKind, ProviderTestResult, Session, TierModelRef, TokenUsage,
-    VaultStatus,
+    Sticker, VaultStatus, WorldBook,
 };
 use mellowlight_gateway::{
     compile_request_for_provider, detect_model_family, normalize_response,
@@ -226,7 +227,7 @@ fn is_local_provider(prov: &ProviderConfig) -> bool {
         .unwrap_or(false)
 }
 
-async fn resolve_provider_api_key(
+pub(crate) async fn resolve_provider_api_key(
     secrets: &Arc<dyn SecretStore>,
     prov: &ProviderConfig,
 ) -> Option<String> {
@@ -326,6 +327,145 @@ async fn resolve_tiered_gateway_configs(
     (resolved, Some(target_tier))
 }
 
+// Failover providers reuse the same request, so the dialogue must fit the smallest routed budget.
+fn chat_context_assembler(
+    configs: &[(ProviderConfig, String)],
+    workflow: &ConsistencyWorkflowConfig,
+) -> ContextAssembler {
+    let mut assembler = ContextAssembler::default();
+    if let Some(budget) = configs
+        .iter()
+        .map(|(provider, _)| {
+            resolve_model_tuning(provider, workflow)
+                .history_token_budget
+                .filter(|budget| *budget > 0)
+                .unwrap_or(assembler.history_token_budget)
+        })
+        .min()
+    {
+        assembler.history_token_budget = budget;
+    }
+    assembler
+}
+
+async fn assemble_session_chat(
+    db: &Database,
+    assembler: ContextAssembler,
+    session: &Session,
+    character: &CharacterCard,
+    history: &[Message],
+    memories: &[MemoryEntry],
+    temperature: f32,
+    cache_mode: CacheActivityMode,
+) -> CoreResult<ChatRequest> {
+    let books = db.get_world_books_by_ids(&character.world_info_ids).await?;
+    let world_info: Vec<_> = books
+        .iter()
+        .flat_map(world_info_entries_from_book)
+        .collect();
+    Ok(assembler.assemble_with_memory_and_persona(
+        &session.id,
+        character,
+        Some((&session.user_persona_name, &session.user_persona)),
+        None,
+        memories,
+        &world_info,
+        history,
+        Some(temperature),
+        Some(1024),
+        cache_mode,
+    ))
+}
+
+async fn chat_sticker_catalog(db: &Database) -> CoreResult<Option<Vec<Sticker>>> {
+    if !db.chat_stickers_enabled().await? {
+        return Ok(None);
+    }
+    Ok(Some(db.list_stickers(None, None).await?))
+}
+
+async fn stream_reply_branch(
+    app: &AppHandle,
+    message_id: &str,
+    request: &ChatRequest,
+    router: FailoverRouter,
+    configs: &[(ProviderConfig, String)],
+    character_name: &str,
+    workflow: &ConsistencyWorkflowConfig,
+    catalog: &[Sticker],
+) -> CoreResult<MessageBranch> {
+    let mut stream = router
+        .with_chat_stickers(catalog.to_vec())
+        .stream_chat(request)
+        .await?;
+    let mut full_content = String::new();
+    let mut model_used: Option<String> = None;
+    let mut token_usage: Option<TokenUsage> = None;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        if !chunk.delta.is_empty() {
+            full_content.push_str(&chunk.delta);
+        }
+        if chunk.model_used.is_some() {
+            model_used = chunk.model_used.clone();
+        }
+        if chunk.token_usage.is_some() {
+            token_usage = chunk.token_usage;
+        }
+        let _ = app.emit(
+            "chat:chunk",
+            ChatChunkEvent {
+                session_id: request.session_id.clone(),
+                message_id: message_id.to_owned(),
+                delta: chunk.delta,
+                done: chunk.done,
+                model_used: model_used.clone(),
+                token_usage,
+                finish_reason: chunk.finish_reason,
+            },
+        );
+    }
+
+    let winning = find_winning_config(configs, model_used.as_deref(), &configs[0].0);
+    let (mut content, _) =
+        normalize_response_for_provider(&full_content, Some(character_name), winning, workflow);
+    // Text-only providers have no authority to create an inline sticker.
+    if catalog.is_empty() && content.contains("[[sticker:") {
+        content = content.replace("[[sticker:", "［[sticker:");
+    }
+    let sticker_descriptions = snapshot_stickers(&content, None, !catalog.is_empty(), catalog)?;
+    Ok(MessageBranch {
+        id: format!("br-{}", Uuid::new_v4()),
+        content,
+        sticker_descriptions,
+        media_attachments: vec![],
+        model_used,
+        token_usage,
+        created_at: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+fn normalize_world_books(mut books: Vec<WorldBook>) -> Vec<WorldBook> {
+    for book in &mut books {
+        if book.id.trim().is_empty() {
+            book.id = format!("world-{}", Uuid::new_v4());
+        }
+        if book.title.trim().is_empty() {
+            book.title = "未命名世界书".to_string();
+        }
+        for (index, entry) in book.entries.iter_mut().enumerate() {
+            if entry.id.trim().is_empty() {
+                entry.id = format!("entry-{}-{}", book.id, index + 1);
+            }
+            if entry.title.trim().is_empty() {
+                entry.title = format!("词条 {}", index + 1);
+            }
+        }
+    }
+    books
+}
+
 fn find_winning_config<'a>(
     active_configs: &'a [(ProviderConfig, String)],
     model_used: Option<&str>,
@@ -369,9 +509,15 @@ pub async fn list_characters(state: State<'_, AppState>) -> Result<Vec<Character
 }
 
 #[tauri::command]
+pub async fn list_world_books(state: State<'_, AppState>) -> Result<Vec<WorldBook>, String> {
+    state.db.list_world_books().await.map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn upsert_character(
     state: State<'_, AppState>,
     mut card: CharacterCard,
+    world_books: Option<Vec<WorldBook>>,
 ) -> Result<CharacterCard, String> {
     let now = chrono::Utc::now().timestamp_millis();
     if card.id.trim().is_empty() {
@@ -381,7 +527,12 @@ pub async fn upsert_character(
         card.created_at = now;
     }
     card.updated_at = now;
-    state.db.upsert_character(&card).await.map_err(map_err)
+    let world_books = world_books.map(normalize_world_books);
+    state
+        .db
+        .upsert_character_with_world_books(&card, world_books.as_deref())
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -444,6 +595,7 @@ pub async fn create_session(
             session_id: created.id.clone(),
             role: MessageRole::Assistant,
             branches: vec![MessageBranch {
+                sticker_descriptions: Default::default(),
                 id: format!("br-{}", Uuid::new_v4()),
                 content: first_message,
                 media_attachments: vec![],
@@ -510,12 +662,21 @@ pub async fn send_message(
         .map_err(map_err)?
         .ok_or_else(|| format!("Character not found: {}", session.character_id))?;
 
+    let sticker_catalog = chat_sticker_catalog(&state.db).await.map_err(map_err)?;
+    let sticker_descriptions = snapshot_stickers(
+        &content,
+        None,
+        sticker_catalog.is_some(),
+        sticker_catalog.as_deref().unwrap_or_default(),
+    )
+    .map_err(map_err)?;
     let now = chrono::Utc::now().timestamp_millis();
     let user_msg = Message {
         id: format!("msg-{}", Uuid::new_v4()),
         session_id: session_id.clone(),
         role: MessageRole::User,
         branches: vec![MessageBranch {
+            sticker_descriptions,
             id: format!("br-{}", Uuid::new_v4()),
             content: content.clone(),
             media_attachments: vec![],
@@ -529,23 +690,13 @@ pub async fn send_message(
     state.db.insert_message(&user_msg).await.map_err(map_err)?;
 
     let history = state.db.list_messages(&session_id).await.map_err(map_err)?;
-    let cache_mode = compute_cache_activity_mode(
-        history.iter().filter(|m| m.id != user_msg.id),
-        now,
-    );
-    let memories = state.db.list_memories(&session_id, None).await.map_err(map_err)?;
-    let chat_req = ContextAssembler::default().assemble_with_memory_and_persona(
-        &session_id,
-        &character,
-        Some((&session.user_persona_name, &session.user_persona)),
-        None,
-        &memories,
-        &[],
-        &history,
-        Some(0.85),
-        Some(1024),
-        cache_mode,
-    );
+    let cache_mode =
+        compute_cache_activity_mode(history.iter().filter(|m| m.id != user_msg.id), now);
+    let memories = state
+        .db
+        .list_memories(&session_id, None)
+        .await
+        .map_err(map_err)?;
 
     let providers = state.db.list_providers().await.map_err(map_err)?;
     let tier_cfg = {
@@ -569,62 +720,44 @@ pub async fn send_message(
             .map_err(|_| "consistency lock poisoned".to_string())?
             .clone()
     };
+    let chat_req = assemble_session_chat(
+        &state.db,
+        chat_context_assembler(&active_configs, &consistency_cfg),
+        &session,
+        &character,
+        &history,
+        &memories,
+        0.85,
+        cache_mode,
+    )
+    .await
+    .map_err(map_err)?;
 
     if !active_configs.is_empty() {
-        let primary_cfg = active_configs[0].0.clone();
-        let router =
-            FailoverRouter::from_configs_with_registry(active_configs.clone(), &state.rate_limiters)
-                .with_consistency(consistency_cfg.clone(), Some(character.name.clone()))
-                .with_tier_guidance(effective_tier, Some(character.low_tier_prompt.clone()));
-        let mut stream = router.stream_chat(&chat_req).await.map_err(map_err)?;
-        let mut full_content = String::new();
-        let mut model_used: Option<String> = None;
-        let mut token_usage: Option<TokenUsage> = None;
-
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(map_err)?;
-            if !chunk.delta.is_empty() {
-                full_content.push_str(&chunk.delta);
-            }
-            if chunk.model_used.is_some() {
-                model_used = chunk.model_used.clone();
-            }
-            if chunk.token_usage.is_some() {
-                token_usage = chunk.token_usage;
-            }
-            let _ = app.emit(
-                "chat:chunk",
-                ChatChunkEvent {
-                    session_id: session_id.clone(),
-                    message_id: assistant_msg_id.clone(),
-                    delta: chunk.delta,
-                    done: chunk.done,
-                    model_used: model_used.clone(),
-                    token_usage,
-                    finish_reason: chunk.finish_reason,
-                },
-            );
-        }
-
-        let winning_cfg = find_winning_config(&active_configs, model_used.as_deref(), &primary_cfg);
-        let (normalized_content, _) = normalize_response_for_provider(
-            &full_content,
-            Some(&character.name),
-            winning_cfg,
-            &consistency_cfg,
+        let router = FailoverRouter::from_configs_with_registry(
+            active_configs.clone(),
+            &state.rate_limiters,
+        )
+        .with_consistency(consistency_cfg.clone(), Some(character.name.clone()))
+        .with_tier_guidance(effective_tier, Some(character.low_tier_prompt.clone()));
+        branches.push(
+            stream_reply_branch(
+                &app,
+                &assistant_msg_id,
+                &chat_req,
+                router,
+                &active_configs,
+                &character.name,
+                &consistency_cfg,
+                sticker_catalog.as_deref().unwrap_or_default(),
+            )
+            .await
+            .map_err(map_err)?,
         );
-
-        branches.push(MessageBranch {
-            id: format!("br-{}", Uuid::new_v4()),
-            content: normalized_content,
-            media_attachments: vec![],
-            model_used,
-            token_usage,
-            created_at: chrono::Utc::now().timestamp_millis(),
-        });
     } else {
         let active_provider = providers.iter().find(|p| p.enabled);
-        let (raw_primary, raw_alternate) = build_demo_reply(&character, &content);
+        let (raw_primary, raw_alternate) =
+            build_demo_reply(&character, &model_message_content(&user_msg.branches[0]));
         let (primary, _) = match active_provider {
             Some(prov) => normalize_response_for_provider(
                 &raw_primary,
@@ -691,6 +824,7 @@ pub async fn send_message(
 
         let reply_ts = chrono::Utc::now().timestamp_millis();
         branches.push(MessageBranch {
+            sticker_descriptions: Default::default(),
             id: format!("br-{}", Uuid::new_v4()),
             content: primary,
             media_attachments: vec![],
@@ -699,6 +833,7 @@ pub async fn send_message(
             created_at: reply_ts,
         });
         branches.push(MessageBranch {
+            sticker_descriptions: Default::default(),
             id: format!("br-{}", Uuid::new_v4()),
             content: alternate,
             media_attachments: vec![],
@@ -727,7 +862,7 @@ pub async fn send_message(
     let preview: String = saved
         .branches
         .first()
-        .map(|b| b.content.replace('\n', " "))
+        .map(|b| model_message_content(b).replace('\n', " "))
         .unwrap_or_default()
         .chars()
         .take(52)
@@ -748,11 +883,7 @@ pub async fn send_message(
     );
 
     let total_msgs_after_reply = history.len() + 1;
-    let last_covered_ts = memories
-        .iter()
-        .map(|m| m.source_end_ts)
-        .max()
-        .unwrap_or(0);
+    let last_covered_ts = memories.iter().map(|m| m.source_end_ts).max().unwrap_or(0);
     let uncompacted_count = history
         .iter()
         .take(total_msgs_after_reply.saturating_sub(MEMORY_KEEP_RECENT_RAW_MESSAGES))
@@ -851,7 +982,7 @@ pub async fn trigger_scene_illustration(
         .branches
         .get(message.active_branch)
         .or_else(|| message.branches.first())
-        .map(|b| b.content.clone())
+        .map(|b| model_message_content(b).into_owned())
         .unwrap_or_default();
 
     let media_providers = state.db.list_media_providers().await.map_err(map_err)?;
@@ -1416,15 +1547,27 @@ pub async fn edit_message(
     message_id: String,
     content: String,
 ) -> Result<Message, String> {
+    let catalog = chat_sticker_catalog(&state.db).await.map_err(map_err)?;
     let updated = state
         .db
-        .edit_message_branch(&message_id, None, &content)
+        .edit_message_branch_with_stickers(&message_id, None, &content, |branch| {
+            snapshot_stickers(
+                &content,
+                Some(branch),
+                catalog.is_some(),
+                catalog.as_deref().unwrap_or_default(),
+            )
+        })
         .await
         .map_err(map_err)?;
 
     if let Ok(msgs) = state.db.list_messages(&updated.session_id).await {
         if msgs.last().map(|m| m.id == message_id).unwrap_or(false) {
-            let preview: String = content.replace('\n', " ").chars().take(52).collect();
+            let preview: String = model_message_content(&updated.branches[updated.active_branch])
+                .replace('\n', " ")
+                .chars()
+                .take(52)
+                .collect();
             let _ = state
                 .db
                 .update_session_preview(
@@ -1472,20 +1615,11 @@ pub async fn regenerate_message(
     let history = &all_msgs[..target_idx];
     let now = chrono::Utc::now().timestamp_millis();
     let cache_mode = compute_cache_activity_mode(history.iter(), now);
-    let memories = state.db.list_memories(&session_id, None).await.map_err(map_err)?;
-
-    let chat_req = ContextAssembler::default().assemble_with_memory_and_persona(
-        &session_id,
-        &character,
-        Some((&session.user_persona_name, &session.user_persona)),
-        None,
-        &memories,
-        &[],
-        history,
-        Some(0.92),
-        Some(1024),
-        cache_mode,
-    );
+    let memories = state
+        .db
+        .list_memories(&session_id, None)
+        .await
+        .map_err(map_err)?;
 
     let providers = state.db.list_providers().await.map_err(map_err)?;
     let tier_cfg = {
@@ -1507,70 +1641,54 @@ pub async fn regenerate_message(
             .map_err(|_| "consistency lock poisoned".to_string())?
             .clone()
     };
+    let chat_req = assemble_session_chat(
+        &state.db,
+        chat_context_assembler(&active_configs, &consistency_cfg),
+        &session,
+        &character,
+        history,
+        &memories,
+        0.92,
+        cache_mode,
+    )
+    .await
+    .map_err(map_err)?;
 
+    let sticker_catalog = chat_sticker_catalog(&state.db).await.map_err(map_err)?;
     let new_branch = if !active_configs.is_empty() {
-        let primary_cfg = active_configs[0].0.clone();
-        let router =
-            FailoverRouter::from_configs_with_registry(active_configs.clone(), &state.rate_limiters)
-                .with_consistency(consistency_cfg.clone(), Some(character.name.clone()))
-                .with_tier_guidance(effective_tier, Some(character.low_tier_prompt.clone()));
-        let mut stream = router.stream_chat(&chat_req).await.map_err(map_err)?;
-        let mut full_content = String::new();
-        let mut model_used: Option<String> = None;
-        let mut token_usage: Option<TokenUsage> = None;
-
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(map_err)?;
-            if !chunk.delta.is_empty() {
-                full_content.push_str(&chunk.delta);
-            }
-            if chunk.model_used.is_some() {
-                model_used = chunk.model_used.clone();
-            }
-            if chunk.token_usage.is_some() {
-                token_usage = chunk.token_usage;
-            }
-            let _ = app.emit(
-                "chat:chunk",
-                ChatChunkEvent {
-                    session_id: session_id.clone(),
-                    message_id: message_id.clone(),
-                    delta: chunk.delta,
-                    done: chunk.done,
-                    model_used: model_used.clone(),
-                    token_usage,
-                    finish_reason: chunk.finish_reason,
-                },
-            );
-        }
-
-        let winning_cfg = find_winning_config(&active_configs, model_used.as_deref(), &primary_cfg);
-        let (normalized_content, _) = normalize_response_for_provider(
-            &full_content,
-            Some(&character.name),
-            winning_cfg,
+        let router = FailoverRouter::from_configs_with_registry(
+            active_configs.clone(),
+            &state.rate_limiters,
+        )
+        .with_consistency(consistency_cfg.clone(), Some(character.name.clone()))
+        .with_tier_guidance(effective_tier, Some(character.low_tier_prompt.clone()));
+        stream_reply_branch(
+            &app,
+            &message_id,
+            &chat_req,
+            router,
+            &active_configs,
+            &character.name,
             &consistency_cfg,
-        );
-
-        MessageBranch {
-            id: format!("br-{}", Uuid::new_v4()),
-            content: normalized_content,
-            media_attachments: vec![],
-            model_used,
-            token_usage,
-            created_at: chrono::Utc::now().timestamp_millis(),
-        }
+            sticker_catalog.as_deref().unwrap_or_default(),
+        )
+        .await
+        .map_err(map_err)?
     } else {
         let active_provider = providers.iter().find(|p| p.enabled);
         let last_user_text = history
             .iter()
             .rev()
             .find(|m| m.role == MessageRole::User)
-            .and_then(|m| m.branches.get(m.active_branch).or_else(|| m.branches.first()))
-            .map(|b| b.content.as_str())
-            .unwrap_or("");
+            .and_then(|m| {
+                m.branches
+                    .get(m.active_branch)
+                    .or_else(|| m.branches.first())
+            })
+            .map(model_message_content)
+            .unwrap_or_default();
 
-        let raw_variant = build_demo_regenerate_variant(&character, last_user_text, branch_count);
+        let raw_variant = build_demo_regenerate_variant(&character, &last_user_text, branch_count);
         let (normalized, _) = match active_provider {
             Some(prov) => normalize_response_for_provider(
                 &raw_variant,
@@ -1592,6 +1710,7 @@ pub async fn regenerate_message(
         let usage = TokenUsage::new(340, normalized.chars().count() as u32);
 
         MessageBranch {
+            sticker_descriptions: Default::default(),
             id: format!("br-{}", Uuid::new_v4()),
             content: normalized,
             media_attachments: vec![],
@@ -1601,7 +1720,7 @@ pub async fn regenerate_message(
         }
     };
 
-    let preview_text = new_branch.content.clone();
+    let preview_text = model_message_content(&new_branch).into_owned();
     let updated = state
         .db
         .append_message_branch(&message_id, new_branch)
@@ -1612,7 +1731,12 @@ pub async fn regenerate_message(
         let preview: String = preview_text.replace('\n', " ").chars().take(52).collect();
         state
             .db
-            .update_session_preview(&session_id, &preview, 0, chrono::Utc::now().timestamp_millis())
+            .update_session_preview(
+                &session_id,
+                &preview,
+                0,
+                chrono::Utc::now().timestamp_millis(),
+            )
             .await
             .map_err(map_err)?;
     }
@@ -2112,4 +2236,110 @@ pub async fn sync_with_lan_peer(
         .sync_with_peer(peer_id)
         .await
         .map_err(map_err)
+}
+
+#[cfg(test)]
+mod chat_context_tests {
+    use super::*;
+    use mellowlight_context_engine::parse_st_v2_with_world_book;
+
+    #[tokio::test]
+    async fn session_chat_keeps_history_after_idle_and_uses_only_linked_world_books() {
+        let parsed = parse_st_v2_with_world_book(
+            r#"{
+            "name":"馆员",
+            "character_book":{"entries":[
+                {"keys":["钟楼"],"content":"馆藏记录在顶层"},
+                {"keys":["钟楼"],"content":"隐藏记录","enabled":false}
+            ]}
+        }"#,
+        )
+        .unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let book = parsed.world_book.unwrap();
+        let mut card = db
+            .upsert_character_with_world_books(&parsed.card, Some(&[book]))
+            .await
+            .unwrap();
+        let session = Session {
+            id: "session".into(),
+            character_id: card.id.clone(),
+            title: "对话".into(),
+            pinned: false,
+            unread_count: 0,
+            last_message_preview: String::new(),
+            user_persona_name: "访客".into(),
+            user_persona: String::new(),
+            updated_at: 0,
+        };
+        let history: Vec<Message> = (0..13)
+            .map(|i| Message {
+                id: format!("m{i}"),
+                session_id: session.id.clone(),
+                created_at: i,
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                branches: vec![MessageBranch {
+                    sticker_descriptions: Default::default(),
+                    id: format!("b{i}"),
+                    content: format!("钟楼第 {i} 条"),
+                    created_at: i,
+                    media_attachments: vec![],
+                    model_used: None,
+                    token_usage: None,
+                }],
+                active_branch: 0,
+            })
+            .collect();
+
+        let mut requests = Vec::new();
+        for gap in [120_000, 240_000] {
+            let mode = compute_cache_activity_mode(history[..12].iter(), 11 + gap);
+            let req = assemble_session_chat(
+                &db,
+                ContextAssembler::default(),
+                &session,
+                &card,
+                &history,
+                &[],
+                0.85,
+                mode,
+            )
+            .await
+            .unwrap();
+            assert_eq!(req.messages.len(), 13);
+            assert_eq!(
+                req.dynamic_context.as_deref(),
+                Some("[World Info]\n馆藏记录在顶层")
+            );
+            requests.push(req);
+        }
+        assert_eq!(requests[0].cache_mode, CacheActivityMode::Warm);
+        assert_eq!(requests[1].cache_mode, CacheActivityMode::Cold);
+        assert_eq!(requests[0].messages, requests[1].messages);
+        assert_eq!(requests[0].system_prompt, requests[1].system_prompt);
+
+        card.world_info_ids.clear();
+        db.upsert_character_with_world_books(&card, None)
+            .await
+            .unwrap();
+        let card = db.get_character(&card.id).await.unwrap().unwrap();
+        let unlinked = assemble_session_chat(
+            &db,
+            ContextAssembler::default(),
+            &session,
+            &card,
+            &history,
+            &[],
+            0.92,
+            CacheActivityMode::Cold,
+        )
+        .await
+        .unwrap();
+        assert!(unlinked.dynamic_context.is_none());
+        assert_eq!(db.list_world_books().await.unwrap().len(), 1);
+    }
 }
